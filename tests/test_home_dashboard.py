@@ -116,7 +116,11 @@ class DashboardTests(TestCase):
                 home.selector.setCurrentIndex(0)
                 self.assertEqual(home.trends['cash'].rows[-1], (2025,(0,)))
                 self.assertIn('2024 자료 없음', home.cash.note.text())
-                self.assertEqual(home.loan_amount.text(), '자료 없음')
+                self.assertEqual(home.loan_amount.text(), '조회 중…')
+                worker.call_args.args[2]({'전체': 1250, '등록금': None, '비등록금': None})
+                self.assertEqual(home.loan_amount.text(), '1,250원')
+                self.assertIn('최근 5개년', home.cash.basis.text())
+                self.assertIsNone(home.t_chart.balance)
                 self.assertEqual(home.planner.day, date(2024,2,29))
             finally:
                 home.close()
@@ -140,3 +144,41 @@ class DashboardTests(TestCase):
                 self.assertEqual(view.lenders.count(), 1)
             finally:
                 view.close()
+
+    def test_fund_lines_and_loan_principal_match_their_sources(self):
+        from dashboard_loans import remaining_principals
+        from loan_manager import build_uploaded_loan_report
+
+        data = load_dashboard()
+        for year in data.years:
+            balance = data.periods[year, '전체'].balance
+            self.assertEqual(complete_sum(balance.fund_amounts), balance.fund)
+        self.assertEqual(data.periods[2025, '전체'].balance.fund_amounts,
+                         (446691914, 11629647563, 8572071512, 0, 4362467132))
+        self.assertEqual(data.periods[2025, '등록금'].balance.fund_amounts, (None, None, None, None, 0))
+        with TemporaryDirectory() as folder:
+            storage = Path(folder)/'loan-sources.zip'
+            amounts = remaining_principals(data, storage)
+            wb = build_uploaded_loan_report(storage, 2026)
+            try:
+                summary = dict(wb['요약'].iter_rows(max_col=2, values_only=True))
+                self.assertEqual(amounts['전체'], summary['남은 원금'])
+            finally:
+                wb.close()
+            self.assertEqual(amounts, {'전체': 7030750000, '등록금': 0, '비등록금': 7030750000})
+
+    def test_replaced_loan_file_updates_total_without_guessing_its_scope(self):
+        from dashboard_loans import remaining_principals
+        from loan_manager import upload_loan_sources
+        from openpyxl import Workbook
+        with TemporaryDirectory() as folder:
+            folder = Path(folder)
+            book = Workbook()
+            book.active.append([None, date(2027,1,1), 1500])
+            path = folder/'신규 차입.xlsx'
+            book.save(path)
+            book.close()
+            storage = folder/'loan-sources.zip'
+            upload_loan_sources([path], storage)
+            self.assertEqual(remaining_principals(load_dashboard(), storage),
+                             {'전체': 1500, '등록금': None, '비등록금': None})

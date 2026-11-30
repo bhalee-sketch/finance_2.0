@@ -1292,7 +1292,9 @@ class ExcelExportWorker:
             available_sheets = excel_file.sheet_names
             excel_file.close()
 
-            sheets_to_process = [s for s in self.SHEET_ORDER if s in available_sheets]
+            from statement_exporter import TYPE_LABEL, SCOPE_SUFFIX, statement_sheet_key
+            sheets_to_process = [name for canonical in self.SHEET_ORDER for name in available_sheets
+                                 if statement_sheet_key(name) == statement_sheet_key(canonical)]
             total_sheets = len(sheets_to_process)
             if not total_sheets:raise ValueError("지원되는 재무제표 시트를 찾지 못했습니다.")
 
@@ -1306,23 +1308,9 @@ class ExcelExportWorker:
 
                 self.progress.emit(int((idx / total_sheets) * 100), f"처리 중: {sheet_name}")
 
-                # 시트 타입과 구분 추출
-                if "자금계산서" in sheet_name:
-                    sheet_type = "자금계산서"
-                elif "재무상태표" in sheet_name:
-                    sheet_type = "재무상태표"
-                elif "운영계산서" in sheet_name:
-                    sheet_type = "운영계산서"
-                else:
-                    sheet_type = "합계잔액시산표"
-
-                # 비등록금을 먼저 체크해야 함 (등록금이 비등록금에 포함되므로)
-                if "전체" in sheet_name:
-                    category = "전체"
-                elif "비등록금" in sheet_name:
-                    category = "비등록금"
-                else:
-                    category = "등록금"
+                kind, scope = statement_sheet_key(sheet_name)
+                sheet_type = TYPE_LABEL[kind]
+                category = SCOPE_SUFFIX[scope]
 
                 ws = wb.create_sheet(title=sheet_name)
 

@@ -106,7 +106,10 @@ def table(parent,columns,cell_grid=False,auto_scroll=False,horizontal_scroll=Tru
 
 
 def open_statement_view(parent,desktop,center,open_file):
-    from statement_database import discover_statements,load_record,export_source
+    from statement_database import viewer_statements,register_statement,load_record,export_source
+    from statement_exporter import statement_sheet_key
+    from statement_loader import extract_year_from_path
+    settings=desktop()/'settings'
     from statement_catalog import column_anchor,amount_text
     from statement_exporter import _build_filtered_sheets,TYPE_LABEL,SCOPE_SUFFIX,export_statement_excel
     window=tk.Toplevel(parent,show_on_create=False);window.title('재무제표 조회 · Excel 저장');dark_titlebar(window)
@@ -204,10 +207,16 @@ def open_statement_view(parent,desktop,center,open_file):
         if path is None:return
         def done(record):
             nonlocal bundle,source,year
-            year=requested;source=path;bundle={'by_year':{year:record}};display()
+            year=requested;source=path;bundle={'by_year':{year:record}}
+            available=[statement_sheet_key(sheet['name']) for sheet in record['sheets'] if sheet['rows']]
+            available=[key for key in available if key]
+            if available and (reverse_types[kind.get()],reverse_scope[scope.get()]) not in available:
+                new_kind,new_scope=available[0]
+                kind.set(TYPE_LABEL[new_kind]);scope.set(SCOPE_SUFFIX[new_scope]);update_parts()
+            else:display()
         jobs.run(lambda:load_record(path),done)
         status.set(f'{requested}년 · 재무제표 읽는 중…')
-    def refresh_years():
+    def refresh_years(preferred=None):
         nonlocal paths,bundle,source,year
         if jobs.busy:return
         stop_render();year_selector.configure(values=[]);bundle={};source=None;year='';tree.delete(*tree.get_children())
@@ -216,16 +225,31 @@ def open_statement_view(parent,desktop,center,open_file):
             paths=found;year_selector.configure(values=list(paths))
             if not paths:
                 selected_year.set('');status.set('저장된 재무제표가 없습니다.');return
-            if selected_year.get() not in paths:selected_year.set(next(iter(paths)))
+            if preferred in paths:selected_year.set(preferred)
+            elif selected_year.get() not in paths:selected_year.set(next(iter(paths)))
             load_year()
         paths={}
-        jobs.run(discover_statements,discovered)
+        jobs.run(lambda:viewer_statements(settings),discovered)
         status.set('저장된 회계연도 확인 중…')
     window.bind('<Destroy>',lambda event:stop_render() if event.widget is window else None,add='+')
     year_selector.bind('<<ComboboxSelected>>',lambda event:load_year())
     actions=ttk.Frame(top);actions.pack(side='right',anchor='n')
-    refresh_button=ttk.Button(actions,text='연도 새로고침',command=refresh_years,padding=(8,7))
-    refresh_button.pack(side='left',padx=(0,6));jobs.controls.append(refresh_button)
+    def upload():
+        if jobs.busy:return
+        filename=filedialog.askopenfilename(parent=window,title='재무제표 파일 업로드',filetypes=[('Excel','*.xlsx *.xlsm')])
+        if not filename:return
+        path=Path(filename)
+        today=datetime.now()
+        initial=extract_year_from_path(path) or today.year-int(today.month<3)
+        selected=tk.simpledialog.askinteger('재무제표 등록',f'{path.name}\n등록할 회계연도를 선택하세요.',
+            initialvalue=int(initial),minvalue=2000,maxvalue=2099,parent=window)
+        if selected is None:return
+        key=str(selected);replace=key in paths
+        if replace and not messagebox.askyesno('재무제표 등록',f'{key}회계연도의 조회 자료를 이 파일로 교체할까요?',parent=window):return
+        jobs.run(lambda:register_statement(path,settings,key,allow_replace=replace),lambda _:refresh_years(key))
+        status.set(f'{key}회계연도 재무제표 등록 중…')
+    upload_button=ttk.Button(actions,text='파일 업로드',command=upload,padding=(8,7))
+    upload_button.pack(side='left',padx=(0,6));jobs.controls.append(upload_button)
     controls=ttk.Frame(top);controls.pack(side='left',anchor='n')
     reverse_types={v:k for k,v in TYPE_LABEL.items()};reverse_scope={v:k for k,v in SCOPE_SUFFIX.items()}
     groups=[]

@@ -4,9 +4,12 @@ from datetime import date
 from pathlib import Path
 import re
 import sqlite3
+import time
 
 from PySide6 import QtCore as C, QtGui as G, QtWidgets as W
 from work_records import RecordBook, SECTIONS
+from dashboard_widgets import background
+from korean_holidays import HolidayYear, RETRY_SECONDS, load_holidays
 
 HEADERS = (*SECTIONS['일정'], '시작', '종료', '구분')
 CHECK = '체크사항'
@@ -86,10 +89,15 @@ class CalendarPanel(W.QWidget):
         self.store = PlannerStore(path)
         self.day = date.today()
         self.events = []
+        self.holiday_years = {}
+        self.pending_years = set()
+        self.planner_error = ''
         self.layout_grid = W.QGridLayout(self)
         self.layout_grid.setContentsMargins(0,0,0,0)
         left = self.left = W.QGroupBox('월간 업무 달력')
+        left.setObjectName('DashboardMonth')
         layout = W.QVBoxLayout(left)
+        layout.setContentsMargins(6, 4, 6, 4)
         bar = W.QHBoxLayout()
         layout.addLayout(bar)
         self.month_title = W.QLabel()
@@ -114,9 +122,12 @@ class CalendarPanel(W.QWidget):
         self.grid.horizontalHeader().setSectionResizeMode(W.QHeaderView.ResizeMode.Stretch)
         self.grid.verticalHeader().setSectionResizeMode(W.QHeaderView.ResizeMode.Stretch)
         self.grid.setHorizontalHeaderLabels(list('일월화수목금토'))
-        self.grid.setMinimumHeight(230)
         self.grid.currentCellChanged.connect(self.pick)
         layout.addWidget(self.grid)
+        self.holiday_status = W.QLabel()
+        self.holiday_status.setWordWrap(True)
+        self.holiday_status.setToolTip('공휴일 출처 · 월력요항 기반 holidays-kr')
+        layout.addWidget(self.holiday_status)
         right = self.right = W.QWidget()
         side = W.QVBoxLayout(right)
         side.setContentsMargins(0,0,0,0)
@@ -163,17 +174,45 @@ class CalendarPanel(W.QWidget):
     def reload(self):
         try:
             self.events = self.store.month(self.day)
-        except (OSError,ValueError, sqlite3.Error) as exc:
+            self.planner_error = ''
+        except (OSError, ValueError, sqlite3.Error) as exc:
             self.events = []
-            self.agenda_box.setTitle('일정 조회 실패')
-            self.agenda.clear()
-            self.checks.clear()
-            self.agenda.addItem(str(exc))
+            self.planner_error = str(exc)
+        self.request_holidays()
+        self.draw_month()
+
+    def request_holidays(self):
+        year = self.day.year
+        current = self.holiday_years.get(year)
+        if year in self.pending_years or (current and time.time() < current.next_check):
             return
+        self.pending_years.add(year)
+        directory = self.store.path.parent / '공휴일'
+
+        def done(result):
+            self.pending_years.discard(year)
+            self.holiday_years[year] = result
+            if self.day.year == year:
+                self.draw_month()
+
+        def failed(error):
+            done(HolidayYear(current.days if current else {}, time.time() + RETRY_SECONDS,
+                             '공휴일 조회 실패 · 저장 자료 표시' if current and current.days else '공휴일 조회 실패'))
+
+        background(self, lambda: load_holidays(year, directory), done, failed)
+
+    def draw_month(self):
+        holidays = self.holiday_years.get(self.day.year)
+        notice = '공휴일 조회 중…' if holidays is None else holidays.status
+        self.holiday_status.setText(notice)
+        self.holiday_status.setVisible(bool(notice))
         weeks = calendar.Calendar(6).monthdayscalendar(self.day.year,self.day.month)
         self.grid.blockSignals(True)
         self.grid.clearContents()
         self.grid.setRowCount(len(weeks))
+        row_height = max(68, self.grid.fontMetrics().lineSpacing() * 3 + 4)
+        header_height = self.grid.horizontalHeader().sizeHint().height()
+        self.grid.setMinimumHeight(max(445, header_height + row_height * len(weeks) + 4))
         self.month_title.setText(f'{self.day.year}년 {self.day.month}월')
         for row,week in enumerate(weeks):
             for col,n in enumerate(week):
@@ -181,12 +220,17 @@ class CalendarPanel(W.QWidget):
                     continue
                 day = self.day.replace(day=n)
                 entries = [e[1][1] for e in self.events if e[1][0]==day.isoformat()]
-                item = W.QTableWidgetItem(str(n)+ ('\n'+entries[0] if entries else ''))
+                names = holidays.days.get(day.isoformat(), []) if holidays else []
+                lines = ['  '.join(filter(None, (str(n), ' · '.join(names))))]
+                lines.extend(entries[:2])
+                if len(entries) > 2:
+                    lines[-1] += f'  외 {len(entries)-2}건'
+                item = W.QTableWidgetItem('\n'.join(lines))
                 item.setData(C.Qt.ItemDataRole.UserRole,n)
-                item.setToolTip('\n'.join(entries))
+                item.setToolTip('\n'.join([*names, *entries]))
                 item.setTextAlignment(C.Qt.AlignmentFlag.AlignTop|C.Qt.AlignmentFlag.AlignLeft)
-                if col in (0,6):
-                    item.setForeground(G.QColor('#A43D53' if col==0 else '#475CB0'))
+                if names or col in (0, 6):
+                    item.setForeground(G.QColor('#A43D53' if names or col == 0 else '#475CB0'))
                 self.grid.setItem(row,col,item)
                 if day==self.day:
                     self.grid.setCurrentCell(row,col)
@@ -202,6 +246,15 @@ class CalendarPanel(W.QWidget):
     def show_day(self):
         self.agenda_box.setTitle(f'{self.day.month}월 {self.day.day}일 일정')
         self.agenda.clear()
+        holidays = self.holiday_years.get(self.day.year)
+        if holidays:
+            for name in holidays.days.get(self.day.isoformat(), []):
+                holiday = W.QListWidgetItem('공휴일 · ' + name)
+                holiday.setForeground(G.QColor('#A43D53'))
+                holiday.setFlags(C.Qt.ItemFlag.ItemIsEnabled)
+                self.agenda.addItem(holiday)
+        if self.planner_error:
+            self.agenda.addItem('업무 일정 조회 실패 · ' + self.planner_error)
         self.checks.blockSignals(True)
         self.checks.clear()
         for key,v in self.events:

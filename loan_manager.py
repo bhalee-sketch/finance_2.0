@@ -174,6 +174,12 @@ def style(wb):
                 if isinstance(cell.value,str):cell.data_type='s'
 
 
+def principal_totals(infos):
+    principal = sum((row[3] for row in infos), ZERO)
+    paid = sum((row[4] for row in infos), ZERO)
+    return principal, paid, max(principal - paid, ZERO)
+
+
 def build_loan_report(root,year,*,source_label=None):
     year=target_year(year);files=find_loan_files(root)
     scheduled=defaultdict(lambda:[ZERO,ZERO]);paid=defaultdict(lambda:[ZERO,ZERO]);warnings=[]
@@ -181,10 +187,10 @@ def build_loan_report(root,year,*,source_label=None):
     report_years={y for y,q in scheduled.keys()|paid.keys()}|{y for info in infos for y in info[1:3] if y}
     wb=Workbook();summary=wb.active;summary.title='요약'
     summary.append(['항목','금액',None,'분기',*HEADERS])
-    totalp=sum((r[3] for r in infos),ZERO);pp=sum((r[4] for r in infos),ZERO)
+    totalp, pp, remaining = principal_totals(infos)
     totali=sum((r[6] for r in infos),ZERO);pi=sum((r[7] for r in infos),ZERO)
     source=('자료 출처',source_label) if source_label else ('원본 폴더',str(Path(root).resolve()))
-    for label,value in [source,('파일 수',len(files)),('총 원금',totalp),('상환 원금',pp),('남은 원금',max(totalp-pp,ZERO)),('총 이자',totali),('상환 이자',pi),('남은 이자',max(totali-pi,ZERO)),('조회 연도',year),('자료 확인 건수',len(warnings))]:summary.append([label,value])
+    for label,value in [source,('파일 수',len(files)),('총 원금',totalp),('상환 원금',pp),('남은 원금',remaining),('총 이자',totali),('상환 이자',pi),('남은 이자',max(totali-pi,ZERO)),('조회 연도',year),('자료 확인 건수',len(warnings))]:summary.append([label,value])
     for q in range(1,5):
         values=status_row(f'{year}년 {q}분기',scheduled[year,q],paid[year,q])
         for c,v in enumerate(values,4):summary.cell(q+1,c,v)

@@ -4,11 +4,13 @@ from datetime import date, datetime
 from decimal import Decimal
 from functools import lru_cache
 from pathlib import Path
+import sqlite3
 from zipfile import BadZipFile
 
 from appendix_data import load_sheet
 from dashboard_finance import SCOPES, complete_sum, year_end
-from loan_manager import active_loan_archive, find_loan_files, parse_date, read_rows, uploaded_loan_sources
+from loan_manager import (active_loan_archive, analyze, find_loan_files, parse_date,
+                          principal_totals, read_rows, uploaded_loan_sources)
 from statement_analysis import optional_money, normalize
 
 NOTE_DB = Path(__file__).resolve().parent/'data'/'appendices'/'balance.sqlite3'
@@ -18,7 +20,8 @@ def iso(value):
     return value.date() if isinstance(value, datetime) else value if isinstance(value, date) else parse_date(value)
 
 
-def schedules(archive):
+@lru_cache(maxsize=2)
+def schedules(archive, stamp):
     result = []
     with uploaded_loan_sources(archive) as folder:
         for path in find_loan_files(folder):
@@ -32,7 +35,7 @@ def schedules(archive):
             total = next((complete_sum((optional_money(r[2]), optional_money(r[15])))
                           for r in reversed(rows) if not r[0] and not r[1] and r[2] is not None), None)
             if dates and total is not None:
-                result.append((path.stem, total, max(r[0] for r in dates), dates))
+                result.append((path.name, total, max(r[0] for r in dates), dates))
     return result
 
 
@@ -130,7 +133,7 @@ def _detail(year, scope, all_parts, archive, archive_stamp, note_stamp):
             alerts.append('상환 원자료 미등록')
         else:
             try:
-                files = schedules(archive)
+                files = schedules(archive, archive_stamp)
             except (BadZipFile, OSError, ValueError) as exc:
                 alerts.append(f'상환일정 조회 실패 · {exc}')
     matches = []
@@ -141,13 +144,15 @@ def _detail(year, scope, all_parts, archive, archive_stamp, note_stamp):
     upcoming = []
     unmatched = False
     for c, candidates in zip(contracts,matches):
+        c['source_file'] = None
         c['name'] = c['note_name'] or '미등록'
         if len(candidates)==1 and sum(candidates[0] in others for others in matches)==1:
             name, _, _, entries = candidates[0]
-            c['name'] = name
+            c['source_file'] = name
+            c['name'] = Path(name).stem
             for due, principal, interest, paid in entries:
                 if due > cutoff and (not paid or paid > cutoff):
-                    upcoming.append((due, c['lender'] or '미등록', name, principal, interest, complete_sum((principal,interest))))
+                    upcoming.append((due, c['lender'] or '미등록', c['name'], principal, interest, complete_sum((principal,interest))))
         else:
             unmatched = True
         grouped[c['lender'] or '미등록'].append(c['balance'])
@@ -160,3 +165,39 @@ def _detail(year, scope, all_parts, archive, archive_stamp, note_stamp):
     if any(c['maturity'] and c['term'] and c['term']!=c['maturity'] for c in contracts):
         alerts.append('명세서의 만기일과 상환기한이 다른 건이 있어 두 날짜를 함께 표시합니다.')
     return contracts, sorted(upcoming,key=lambda r:r[0]), by_lender, total, alerts
+
+
+def remaining_principals(data, storage):
+    """Use payment records for amounts; the reconciled note only identifies account scope."""
+    archive = active_loan_archive(storage)
+    scheduled = defaultdict(lambda: [0, 0])
+    paid = defaultdict(lambda: [0, 0])
+    with uploaded_loan_sources(archive) as folder:
+        records = {path.name: analyze(path, scheduled, paid, []) for path in find_loan_files(folder)}
+    result = dict.fromkeys(SCOPES)
+    result['전체'] = principal_totals(records.values())[2]
+    if data is None:
+        return result
+    year, balance = data.latest_balance('전체')
+    if balance is None:
+        return result
+    owners = defaultdict(set)
+    for scope in SCOPES[1:]:
+        period = data.periods.get((year, scope))
+        if not period or not period.balance:
+            return result
+        try:
+            contracts, _, _, closing_total, _ = detail_for(data, year, scope, storage)
+        except (OSError, ValueError, sqlite3.Error, BadZipFile):
+            return result
+        if closing_total is None or closing_total != complete_sum(period.balance.loan_parts):
+            return result
+        for contract in contracts:
+            if contract['source_file']:
+                owners[contract['source_file']].add(scope)
+    outstanding = [name for name, row in records.items() if row[3] != row[4]]
+    # A refreshed file can contain new borrowing with no identified account scope.
+    if all(len(owners[name]) == 1 for name in outstanding):
+        for scope in SCOPES[1:]:
+            result[scope] = principal_totals([records[name] for name in outstanding if scope in owners[name]])[2]
+    return result

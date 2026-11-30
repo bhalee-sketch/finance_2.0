@@ -13,7 +13,7 @@ from statement_ui import table
 from ui_theme import dark_titlebar
 
 
-def open_loans(parent, center, open_file):
+def open_loans(parent, center, open_file, on_sources_changed=None):
     window = tk.Toplevel(parent)
     window.title('차입금관리')
     width = min(800, window.winfo_screenwidth()-40)
@@ -76,8 +76,11 @@ def open_loans(parent, center, open_file):
             control._q.setVisible(not closing)
         update_work_status()
 
-    def show_closing_loans(data, selected_year, scope):
+    def show_dashboard_loans(data, selected_year, scope, principal):
         nonlocal closing_view, closing_page
+        if selected_year is None:
+            results._q.setCurrentIndex(0)
+            return
         if closing_view is None:
             from dashboard_loan_view import ClosingLoanView
             page = ttk.Frame(results)
@@ -86,10 +89,11 @@ def open_loans(parent, center, open_file):
             closing_view = ClosingLoanView(storage)
             layout.addWidget(closing_view)
             results.add(page,text='결산 기준 차입금')
-        results._q.setCurrentIndex(results._q.count()-1)
+        results._q.setCurrentIndex(0 if scope == '전체' else results._q.count()-1)
+        closing_view.set_principal(principal)
         closing_view.display(data, selected_year, scope)
         update_work_status()
-    window.show_closing_loans = show_closing_loans
+    window.show_dashboard_loans = show_dashboard_loans
     report = None
     exported_path = None
 
@@ -113,6 +117,8 @@ def open_loans(parent, center, open_file):
             return
 
         def updated(_count):
+            if on_sources_changed is not None:
+                on_sources_changed()
             reset_repayment()
             if closing_view is not None:
                 closing_view.refresh()

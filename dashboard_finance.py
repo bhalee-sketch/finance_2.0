@@ -11,6 +11,7 @@ from statement_analysis import normalize, optional_money
 from statement_database import DATABASE, discover_statements, iter_analysis_sheets
 
 SCOPE_NAMES = {'전체': '교비 합산', '등록금': '등록금회계', '비등록금': '비등록금회계'}
+FUND_NAMES = ('연구기금', '건축기금', '장학기금', '퇴직기금', '특정목적기금')
 MILLION = Decimal(1_000_000)
 LOAN_PATHS = (('유동부채', '단기차입금'), ('고정부채', '장기차입금'))
 
@@ -56,6 +57,12 @@ class Balance:
     right_total: Decimal | None
     fund: Decimal | None
     loan_parts: tuple
+
+    @property
+    def fund_amounts(self):
+        amounts = {path[-1]: value for section, path, value in self.accounts
+                   if section == '자산' and path[:-1] == ('투자와기타자산', '임의기금')}
+        return tuple(amounts.get('임의' + name) for name in FUND_NAMES)
 
     @property
     def debt(self):

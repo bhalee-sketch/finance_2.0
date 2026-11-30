@@ -78,7 +78,7 @@ class LoadingDialogTests(unittest.TestCase):
                     set_appearance(root,'light',q.font.families()[0],text_scale=scale)
                     deadline=time.monotonic()+.3
                     while time.monotonic()<deadline:q.application().processEvents();time.sleep(.005)
-                    buttons=[w for w in view._q.findChildren(q.W.QPushButton) if 'Excel 저장' in w.text() or w.text()=='연도 새로고침']
+                    buttons=[w for w in view._q.findChildren(q.W.QPushButton) if 'Excel 저장' in w.text() or w.text()=='파일 업로드']
                     self.assertEqual(len(buttons),3)
                     for button in buttons:
                         self.assertGreaterEqual(button.y(),button.parentWidget().contentsRect().top())

@@ -1,7 +1,7 @@
 from PySide6 import QtCore as C, QtWidgets as W
 
 from dashboard_finance import SCOPE_NAMES, complete_sum, difference, won, year_end
-from dashboard_loans import detail_for
+from dashboard_loans import detail_for, remaining_principals
 from dashboard_widgets import DataTable, background
 
 
@@ -13,6 +13,8 @@ class ClosingLoanView(W.QWidget):
         self.request = 0
         self.result = None
         layout = W.QVBoxLayout(self)
+        self.principal = W.QLabel()
+        layout.addWidget(self.principal)
         self.caption = W.QLabel()
         self.status = W.QLabel()
         for label in (self.caption, self.status):
@@ -53,6 +55,9 @@ class ClosingLoanView(W.QWidget):
             (due, name, project, *(won(v) if v is not None else '미등록' for v in (principal, interest, amount)))
             for due, name, project, principal, interest, amount in rows if not lender or name == lender
         ])
+
+    def set_principal(self, amount):
+        self.principal.setText(f'차입금관리 남은 원금  {won(amount)}')
 
     def display(self, data, year, scope):
         self.context = data, year, scope
@@ -96,4 +101,17 @@ class ClosingLoanView(W.QWidget):
 
     def refresh(self):
         if self.context:
-            self.display(*self.context)
+            data, year, scope = self.context
+            self.display(data, year, scope)
+            request = self.request
+            self.principal.setText('남은 원금 조회 중…')
+
+            def updated(amounts):
+                if request == self.request:
+                    self.set_principal(amounts.get(scope))
+
+            def failed(error):
+                if request == self.request:
+                    self.principal.setText(f'남은 원금 조회 실패 · {error}')
+            storage = self.storage
+            background(self, lambda: remaining_principals(data, storage), updated, failed)

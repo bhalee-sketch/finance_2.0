@@ -32,9 +32,42 @@ def discover_statements(database=DATABASE):
     database = Path(database)
     if not database.exists():
         return {}
-    with connect(database) as connection:
+    with closing(connect(database)) as connection:
         return {str(year): StatementSource(database, str(year)) for year, in connection.execute(
             'SELECT fiscal_year FROM workbooks ORDER BY fiscal_year DESC')}
+
+
+def viewer_statements(settings):
+    years = discover_statements()
+    years.update(discover_statements(settings / '재무제표.sqlite3'))
+    return dict(sorted(years.items(), reverse=True))
+
+
+def register_statement(path, settings, year, *, allow_replace=False):
+    from scripts.import_statement_db import import_workbook
+    from statement_exporter import statement_sheet_key
+    from zipfile import BadZipFile
+
+    if len(str(year)) != 4 or not str(year).isascii() or not str(year).isdigit() or not 2000 <= int(year) <= 2099:
+        raise ValueError('회계연도는 2000년부터 2099년까지 선택할 수 있습니다.')
+    if path.suffix.lower() not in ('.xlsx', '.xlsm') or path.name.startswith('~$'):
+        raise ValueError('등록할 재무제표 Excel 파일(.xlsx, .xlsm)을 선택하세요.')
+    if not allow_replace and str(year) in discover_statements():
+        raise ValueError(f'{year}회계연도에 내장 재무제표가 있습니다.')
+
+    def validate(workbook):
+        for sheet in workbook.worksheets:
+            if statement_sheet_key(sheet.title) and any(
+                any(value is not None and value != '' for value in row)
+                for row in sheet.iter_rows(min_row=2, values_only=True)
+            ):
+                return
+        raise ValueError('재무제표 시트를 찾을 수 없습니다. 자금계산서(전체), 재무상태표(등록금) 등 조회할 시트의 이름과 데이터 행을 확인하세요.')
+
+    try:
+        import_workbook(path, settings / '재무제표.sqlite3', int(year), validate=validate, allow_replace=allow_replace)
+    except BadZipFile as exc:
+        raise ValueError('Excel 파일을 열 수 없습니다. 파일 형식 또는 암호 설정을 확인하세요.') from exc
 
 
 def decode(value):

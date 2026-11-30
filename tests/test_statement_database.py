@@ -71,9 +71,9 @@ class DatabaseTests(unittest.TestCase):
                 time.sleep(.01)
             self.fail(window._work_status.get())
         try:
-            with patch.object(q.messagebox, 'showerror', side_effect=lambda *a, **k: errors.append(str(a))), patch(
+            with tempfile.TemporaryDirectory() as desktop, patch.object(q.messagebox, 'showerror', side_effect=lambda *a, **k: errors.append(str(a))), patch(
                     'statement_loader.load_workbook', side_effect=AssertionError('Original Excel accessed')):
-                open_statement_view(root, lambda: (_ for _ in ()).throw(AssertionError('PC desktop accessed')),
+                open_statement_view(root, lambda: Path(desktop),
                                     lambda *a: None, lambda *a: None)
                 window = next(w for w in root.children.values() if isinstance(w, q.Toplevel))
                 self.assertIn('2025', pump_ready(window))

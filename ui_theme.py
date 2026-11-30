@@ -38,8 +38,8 @@ QCheckBox::indicator:disabled {{ border-color:{border}; }}
 QComboBox QAbstractItemView::item:hover,QComboBox QAbstractItemView::item:selected {{ background:{selection}; color:{text}; }}
 QGroupBox {{ border:1px solid {border}; border-radius:6px; margin-top:12px; padding:10px; }}
 QGroupBox::title {{ subcontrol-origin:margin; left:10px; padding:0 4px; color:{muted}; }}
+QGroupBox#DashboardCard,QGroupBox#DashboardMonth {{ padding:4px; }}
 QGroupBox#DashboardCard::title {{ color:{'#273161' if light else text}; font-weight:700; }}
-QHeaderView#DashboardBalanceRows::section {{ padding:1px 3px; }}
 QTableView:focus {{ border-color:{accent}; }}
 QTableView {{ background:{panel}; alternate-background-color:{stripe}; border:1px solid {border}; gridline-color:{border}; selection-background-color:{selection}; selection-color:{text}; }}
 QHeaderView::section {{ background:{panel}; color:{muted}; border:0; border-bottom:1px solid {border}; border-right:1px solid {border}; padding:8px; font-weight:600; }}

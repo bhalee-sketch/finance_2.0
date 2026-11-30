@@ -5,6 +5,8 @@ Original Excel formatting remains available in the separately retained workbook.
 """
 import argparse
 from collections import defaultdict
+from contextlib import ExitStack, closing
+from io import BytesIO
 from datetime import date, datetime, time, timezone
 from decimal import Decimal
 import hashlib
@@ -21,15 +23,18 @@ def encode(value):
     return json.dumps(value, ensure_ascii=False, allow_nan=False)
 
 
-def import_workbook(source, database, year):
+def import_workbook(source, database, year, *, validate=None, allow_replace=False):
     source, database = Path(source), Path(database)
-    digest = hashlib.sha256(source.read_bytes()).hexdigest()
-    database.parent.mkdir(parents=True, exist_ok=True)
-    workbook = load_workbook(source, data_only=False)
-    cached = load_workbook(source, data_only=True)
-    connection = sqlite3.connect(database)
-    connection.execute('PRAGMA foreign_keys=ON')
-    try:
+    raw = source.read_bytes()
+    digest = hashlib.sha256(raw).hexdigest()
+    with ExitStack() as stack:
+        workbook = stack.enter_context(closing(load_workbook(BytesIO(raw), data_only=False)))
+        cached = stack.enter_context(closing(load_workbook(BytesIO(raw), data_only=True)))
+        if validate:
+            validate(cached)
+        database.parent.mkdir(parents=True, exist_ok=True)
+        connection = stack.enter_context(closing(sqlite3.connect(database)))
+        connection.execute('PRAGMA foreign_keys=ON')
         connection.executescript('''
             CREATE TABLE IF NOT EXISTS workbooks (
                 id INTEGER PRIMARY KEY, fiscal_year INTEGER NOT NULL UNIQUE,
@@ -47,11 +52,18 @@ def import_workbook(source, database, year):
                 PRIMARY KEY(sheet_id, row_number, column_number));
         ''')
         with connection:
+            connection.execute("BEGIN IMMEDIATE")
             existing = connection.execute(
                 'SELECT id, sha256 FROM workbooks WHERE fiscal_year=?', (year,)
             ).fetchone()
             if existing and existing[1] != digest:
-                raise ValueError(f'{year} already contains a different workbook; refusing to overwrite')
+                if not allow_replace:
+                    raise ValueError(f'{year}회계연도에 이미 등록된 재무제표가 있습니다.')
+                old_id = existing[0]
+                connection.execute('DELETE FROM cells WHERE sheet_id IN (SELECT id FROM sheets WHERE workbook_id=?)', (old_id,))
+                connection.execute('DELETE FROM sheets WHERE workbook_id=?', (old_id,))
+                connection.execute('DELETE FROM workbooks WHERE id=?', (old_id,))
+                existing = None
             if existing:
                 workbook_id = existing[0]
             else:
@@ -107,10 +119,6 @@ def import_workbook(source, database, year):
             assert not connection.execute('PRAGMA foreign_key_check').fetchall()
         return {'fiscal_year': year, 'source_sha256': digest, 'sheets': report,
                 'verification': 'All cell values, cached values, types, number formats and numeric column totals match'}
-    finally:
-        connection.close()
-        workbook.close()
-        cached.close()
 
 
 if __name__ == '__main__':

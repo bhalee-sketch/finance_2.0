@@ -1,12 +1,13 @@
 """Home workspace: independently selectable financial scope and work calendar."""
-from itertools import zip_longest
 
-from PySide6 import QtGui as G, QtWidgets as W
+from PySide6 import QtWidgets as W
 
 from dashboard_calendar import CalendarPanel
-from dashboard_finance import (Period, SCOPE_NAMES, complete_sum, difference, load_dashboard,
-                               millions, won, year_end)
-from dashboard_widgets import BalanceTable, DataTable, Trend, background
+from dashboard_finance import (FUND_NAMES, Period, SCOPE_NAMES, difference, load_dashboard,
+                               won, year_end)
+from dashboard_widgets import BalanceChart, DataTable, Trend, background
+from dashboard_loans import remaining_principals
+from loan_manager import active_loan_archive
 
 
 class Card(W.QGroupBox):
@@ -15,6 +16,8 @@ class Card(W.QGroupBox):
         self.setObjectName("DashboardCard")
         self.setMinimumWidth(0)
         self.body = W.QVBoxLayout(self)
+        self.body.setContentsMargins(6, 4, 6, 4)
+        self.body.setSpacing(3)
         line = W.QHBoxLayout()
         self.body.addLayout(line)
         self.basis = W.QLabel()
@@ -41,6 +44,11 @@ class Dashboard(W.QScrollArea):
         self.data = None
         self.scope = '전체'
         self.open_loans = open_loans
+        self.loan_storage = settings/'loan-sources.zip'
+        self.loan_signature = None
+        self.loan_request = 0
+        self.principals = {}
+        self.loan_state = '조회 중…'
         self.mode = None
         panel = W.QWidget()
         self.setWidget(panel)
@@ -59,7 +67,7 @@ class Dashboard(W.QScrollArea):
         layout.addLayout(head)
         self.status = W.QLabel('재무제표 조회 중…')
         self.status.setWordWrap(True)
-        layout.addWidget(self.status)
+        head.insertWidget(1, self.status)
         self.cards = W.QGridLayout()
         layout.addLayout(self.cards)
         self.cash = Card('자금계산서 총액',lambda:self.detail('자금계산서'))
@@ -67,18 +75,19 @@ class Dashboard(W.QScrollArea):
         self.operation = Card('운영계산서',lambda:self.detail('운영계산서'))
         self.fund = Card('임의기금',lambda:self.detail('임의기금'))
         self.trends = {}
-        for key,card,labels,line in [('cash',self.cash,['총액'],False),('operation',self.operation,['운영수익','운영비용'],True),
-                                     ('fund',self.fund,['임의기금 잔액'],False)]:
-            chart = Trend(labels,line)
+        for key, card, labels in [('cash', self.cash, ['자금계산서 총액']),
+                                  ('operation', self.operation, ['운영수익', '운영비용']),
+                                  ('fund', self.fund, FUND_NAMES)]:
+            chart = Trend(labels)
             card.content(chart)
             self.trends[key] = chart
-        self.t_table = BalanceTable()
-        self.balance.content(self.t_table)
+        self.t_chart = BalanceChart()
+        self.balance.content(self.t_chart)
         self.loan = Card('차입금 잔액')
         self.loan_amount = W.QPushButton('조회 중…')
         self.loan_amount.setStyleSheet('font-weight:700; font-size:13pt;')
         self.loan_amount.clicked.connect(self.show_loans)
-        self.loan.body.insertWidget(0,self.loan_amount)
+        self.loan.body.itemAt(0).layout().insertWidget(0, self.loan_amount)
         self.loan_amount.setObjectName("DashboardLoanAmount")
         self.right = W.QWidget()
         stack = W.QVBoxLayout(self.right)
@@ -90,28 +99,31 @@ class Dashboard(W.QScrollArea):
         self.selector.currentIndexChanged.connect(self.filter_changed)
         self.arrange()
         self.set_finance_enabled(False)
+        self.render_loan()
         background(self,load_dashboard,self.loaded,self.failed)
 
     def set_finance_enabled(self,enabled):
         for card in (self.cash,self.balance,self.operation,self.fund):
             card.more.setEnabled(enabled)
-        self.loan_amount.setEnabled(enabled)
+
 
     def failed(self,error):
         self.set_finance_enabled(False)
         self.status.setText(f'재무제표 조회 실패 · {error}')
-        self.loan_amount.setText('조회 실패')
+        self.refresh_loans()
         for chart in self.trends.values():
             chart.set_rows([], '조회 실패')
 
     def loaded(self,data):
         self.data = data
         self.render()
+        self.refresh_loans()
 
     def filter_changed(self):
         self.scope = self.selector.currentData()
         if self.data is not None:
             self.render()
+        self.render_loan()
 
     def resizeEvent(self,event):
         super().resizeEvent(event)
@@ -127,7 +139,8 @@ class Dashboard(W.QScrollArea):
         for i,card in enumerate((self.cash,self.balance,self.operation,self.right)):
             self.cards.addWidget(card,i//mode,i%mode)
         for i in range(4):
-            self.cards.setColumnStretch(i,(2 if i==1 and mode==4 else 1) if i<mode else 0)
+            stretch = (3, 4, 3, 4)[i] if mode == 4 else int(i < mode)
+            self.cards.setColumnStretch(i, stretch)
         self.planner.arrange(width<770)
 
     def render(self):
@@ -137,90 +150,90 @@ class Dashboard(W.QScrollArea):
             self.status.setText('재무제표 자료 없음')
             for chart in self.trends.values():
                 chart.set_rows([])
-            self.loan_amount.setText('자료 없음')
             return
         scope = SCOPE_NAMES[self.scope]
         latest = self.data.periods.get((years[-1], self.scope), Period())
         status = '최근 연도 미확정' if any('미확정' in issue for issue in latest.errors.values()) else '확정결산'
-        self.status.setText(f'{years[0]}–{years[-1]}회계연도 · {status} · {scope}')
+        self.status.setText(f'최근 5개년 · {status} · {scope}')
         series = {k:[] for k in self.trends}
         notes = {k:[] for k in self.trends}
         for year in years:
             p = self.data.periods.get((year,self.scope),Period())
             delta = difference(*p.cash)
             values = {'cash':(p.cash[0] if delta==0 else None,), 'operation':p.operation,
-                      'fund':(p.balance.fund if p.balance else None,)}
+                      'fund':p.balance.fund_amounts if p.balance else (None,) * len(FUND_NAMES)}
             for key,kind in [('cash','자금계산서'),('operation','운영계산서'),('fund','재무상태표')]:
                 series[key].append((year,values[key]))
                 if kind in p.errors:
                     notes[key].append(f'{year} 확인 필요 · {p.errors[kind]}')
                 elif key=='cash' and delta not in (None,0):
                     notes[key].append(f'{year} 확인 필요 · 차이 {won(delta)}')
-                elif None in values[key]:
+                elif all(v is None for v in values[key]) or (key != 'fund' and None in values[key]):
                     notes[key].append(f'{year} 자료 없음')
         for key,card in [('cash',self.cash),('operation',self.operation),('fund',self.fund)]:
             self.trends[key].set_rows(series[key])
-            card.basis.setText(f'{years[0]}–{years[-1]} · {scope} · 억 원')
+            card.basis.setText(f'최근 5개년 · {scope} · 억 원')
             card.note.setText('\n'.join(notes[key]))
             card.note.setVisible(bool(notes[key]))
         year,b = self.data.latest_balance(self.scope)
         self.balance.more.setEnabled(b is not None)
-        self.loan_amount.setEnabled(b is not None)
         if b is None:
             self.balance.basis.setText('자료 없음')
-            self.t_table.setRowCount(0)
+            self.t_chart.set_balance(None)
             self.balance.note.clear()
-            self.loan_amount.setText('자료 없음')
-            self.loan.basis.clear()
             return
         self.balance.basis.setText(f'{year_end(year)} · {scope}\n단위: 백만원')
-        capital = b.capital_items
-        right = [*b.liabilities,('부채 소계',b.debt),*capital,('기본금 소계',b.equity)]
-        paired = list(zip_longest(b.assets,right,fillvalue=None))
-        paired.append((('자산총계',b.left_total),('부채 및 기본금 총계',b.right_total)))
-        values = []
-        for pair in paired:
-            row = []
-            for part in pair:
-                if part is None:
-                    row.extend(['',''])
-                else:
-                    name,val = part
-                    row.extend([name, '자료 없음' if val is None else f'{millions(val):,}'])
-            values.append(row)
-        self.t_table.populate(['자산','금액','부채 및 기본금','금액'],values)
-        for i,pair in enumerate(paired):
-            for j,part in enumerate(pair):
-                if part is None:
-                    continue
-                label,val = part
-                for col in (2*j,2*j+1):
-                    cell = self.t_table.item(i,col)
-                    cell.setToolTip(f'{label}  {won(val)}')
-                    if i==len(paired)-1 or label.endswith('소계'):
-                        font=cell.font()
-                        font.setBold(True)
-                        cell.setFont(font)
-                        palette = self.palette()
-                        cell.setBackground(palette.color(G.QPalette.ColorRole.AlternateBase))
-        self.t_table.fit()
-        self.t_table.resizeRowsToContents()
-        self.t_table.setMinimumHeight(self.t_table.verticalHeader().length()+self.t_table.horizontalHeader().height()+
-                                      self.t_table.horizontalScrollBar().sizeHint().height()+4)
+        self.t_chart.set_balance(b)
         notes = [f'{label} {won(diff)}' for label,diff in b.checks.items() if diff!=0]
         text = '확인 필요 · '+' / '.join(notes) if notes else '원 단위 합계 일치'
         if b.rounding_note:
             text += '\n백만원 반올림으로 항목 합과 표시 총계에 차이가 있습니다.'
         self.balance.note.setText(text)
-        self.loan_amount.setText(won(complete_sum(b.loan_parts)))
-        self.loan.basis.setText(f'{year_end(year)} 기준 · {scope}')
-        self.loan.note.hide()
+
+    def refresh_loans(self):
+        archive = active_loan_archive(self.loan_storage)
+        try:
+            stat = archive.stat()
+            signature = (archive, stat.st_mtime_ns, stat.st_size, id(self.data))
+        except OSError:
+            signature = (archive, None, id(self.data))
+        if signature == self.loan_signature:
+            return
+        self.loan_signature = signature
+        self.loan_request += 1
+        request = self.loan_request
+        self.principals = {}
+        self.loan_state = '조회 중…'
+        self.render_loan()
+        data, storage = self.data, self.loan_storage
+
+        def done(amounts):
+            if request == self.loan_request:
+                self.principals = amounts
+                self.loan_state = ''
+                self.render_loan()
+
+        def failed(error):
+            if request == self.loan_request:
+                self.loan_signature = None
+                self.loan_state = '조회 실패'
+                self.render_loan()
+                self.loan_amount.setToolTip(str(error))
+        background(self, lambda: remaining_principals(data, storage), done, failed)
+
+    def render_loan(self):
+        value = self.principals.get(self.scope)
+        self.loan_amount.setText(self.loan_state or won(value))
+        self.loan_amount.setEnabled(not self.loan_state)
+        self.loan.basis.setText(f'차입금관리 남은 원금 · {SCOPE_NAMES[self.scope]}')
+        unknown = not self.loan_state and value is None
+        self.loan.note.setText('원자료의 회계 구분 확인 필요' if unknown else '')
+        self.loan.note.setVisible(unknown)
+        self.loan_amount.setToolTip('등록 원자료에 반영된 총 원금에서 상환 원금을 차감합니다.')
 
     def show_loans(self):
-        if self.data:
-            year,b = self.data.latest_balance(self.scope)
-            if b:
-                self.open_loans(self.data,year,self.scope)
+        year, _ = self.data.latest_balance(self.scope) if self.data else (None, None)
+        self.open_loans(self.data, year, self.scope, self.principals.get(self.scope))
 
     def detail(self,kind):
         dlg = W.QDialog(self)
@@ -237,7 +250,7 @@ class Dashboard(W.QScrollArea):
             rows.extend([('자산','자산총계',won(b.left_total)),('부채와기본금','부채 및 기본금 총계',won(b.right_total))])
             grid.populate(['구분','계정과목','금액'],rows)
         else:
-            basis = f'{years[0]}–{years[-1]}회계연도 · {SCOPE_NAMES[self.scope]}'
+            basis = f'최근 5개년 · {SCOPE_NAMES[self.scope]}'
             rows = []
             for y in years:
                 p = self.data.periods.get((y,self.scope),Period())
@@ -247,9 +260,10 @@ class Dashboard(W.QScrollArea):
                 elif kind=='운영계산서':
                     rows.append((y,*(won(v) for v in p.operation)))
                 else:
-                    rows.append((y,won(p.balance.fund if p.balance else None)))
+                    amounts = p.balance.fund_amounts if p.balance else (None,) * len(FUND_NAMES)
+                    rows.append((y, *(won(v) for v in amounts), won(p.balance.fund if p.balance else None)))
             headers = {'자금계산서':['연도','자금수입총계','자금지출총계','차이','검증'],
-                       '운영계산서':['연도','운영수익 총계','운영비용 총계'],'임의기금':['연도','임의기금 잔액']}
+                       '운영계산서':['연도','운영수익 총계','운영비용 총계'],'임의기금':['연도', *FUND_NAMES, '임의기금 합계']}
             grid.populate(headers[kind], rows)
         layout.addWidget(W.QLabel(basis+' · 단위: 원'))
         layout.addWidget(grid)

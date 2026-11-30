@@ -124,6 +124,16 @@ def _part_bounds(type_key: str, rows: list[Any]) -> tuple[int, int]:
     return -1,-1
 
 
+def statement_sheet_key(name):
+    normalized = re.sub(r"\s+", "", name)
+    for kind, prefix in TYPE_PREFIX.items():
+        if normalized.startswith(prefix):
+            for scope, suffix in SCOPE_SUFFIX.items():
+                if f"({suffix})" in normalized:
+                    return kind, scope
+    return None
+
+
 def _build_filtered_sheets(
     bundle: dict[str, Any],
     year: str,
@@ -133,18 +143,8 @@ def _build_filtered_sheets(
 ) -> list[dict[str, Any]]:
     record = (bundle.get("by_year") or {}).get(year) or {}
     sheets = record.get("sheets") or []
-    selected_prefix = TYPE_PREFIX.get(type_key, TYPE_PREFIX["fund"])
-    selected_scope = SCOPE_SUFFIX.get(scope_key, SCOPE_SUFFIX["all"])
-
-    filtered = []
-    for sheet in sheets:
-        name = str(sheet.get("name", ""))
-        normalized = re.sub(r"\s+", "", name)
-        if not normalized.startswith(selected_prefix):
-            continue
-        if f"({selected_scope})" not in normalized:
-            continue
-        filtered.append(sheet)
+    key = (type_key if type_key in TYPE_PREFIX else "fund", scope_key if scope_key in SCOPE_SUFFIX else "all")
+    filtered = [sheet for sheet in sheets if statement_sheet_key(sheet.get("name", "")) == key]
 
     result: list[dict[str, Any]] = []
     for sheet in filtered:

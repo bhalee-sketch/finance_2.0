@@ -224,7 +224,7 @@ def main():
 
     def loans_view():
         from loan_ui import open_loans
-        open_loans(root,center_window,open_result_file)
+        open_loans(root,center_window,open_result_file,launcher.workspace.dashboard.refresh_loans)
 
     def transfer_view():
         from transfer_ui import open_transfer
