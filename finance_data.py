@@ -11,6 +11,7 @@ import os
 from openpyxl import Workbook, load_workbook
 from openpyxl.styles import Font, PatternFill, Alignment
 from openpyxl.utils import get_column_letter
+import xlrd
 from verifier import open_legacy_workbook
 
 LEDGER_COLUMNS = '년도 회계단위 관 항 목 회계일자 전표번호 대사업 중사업 소사업 세부사업 부서명 차변 대변 거래선명 적요 재원'.split()
@@ -55,7 +56,6 @@ def ledger_total_row(records,columns):
 def rows(path):
     path = Path(path)
     if path.suffix.lower() == '.xls':
-        import xlrd
         wb = open_legacy_workbook(path)
         try:
             sheet = wb.sheet_by_index(0)
@@ -241,22 +241,31 @@ def merge_excel(sources,target,ledger=False):
         for path in sources:
             stream=rows(path)
             try:
-                header=next(stream,[])
-                while header and not text(header[-1]):header.pop()
-                if not header or not any(text(v) for v in header):raise ValueError(f'{path.name}: 첫 행의 헤더가 없습니다.')
                 if ledger:
+                    header=next(stream,[])
+                    while header and not text(header[-1]):header.pop()
+                    if not header or not any(text(v) for v in header):raise ValueError(f'{path.name}: 첫 행의 헤더가 없습니다.')
                     normalized=[text(v) for v in header]
                     if headers is None:
                         headers=normalized;sheet=wb.create_sheet('원장통합');append_row(sheet,header)
                     elif normalized!=headers:raise ValueError(f'{path.name}: 헤더의 이름 또는 순서가 첫 파일과 다릅니다. 통합을 중단했습니다.')
+                    for number,row in enumerate(stream,2):
+                        if not any(text(v) for v in row):continue
+                        if any(text(v) for v in row[len(header):]):raise ValueError(f'{path.name} {number}행: 헤더 밖에 데이터가 있습니다.')
+                        if sheet._current_row>=1048576:raise ValueError('Excel 한 시트의 최대 행 수를 초과합니다. 파일을 나눠 통합하세요.')
+                        append_row(sheet,row[:len(header)]);count+=1
                 else:
                     name=re.sub(r'[\\/*?:\[\]]','_',path.stem).strip("'")[:31] or 'Sheet'
-                    sheet=wb.create_sheet(name);append_row(sheet,header)
-                for number,row in enumerate(stream,2):
-                    if not any(text(v) for v in row):continue
-                    if any(text(v) for v in row[len(header):]):raise ValueError(f'{path.name} {number}행: 헤더 밖에 데이터가 있습니다.')
-                    if sheet._current_row>=1048576:raise ValueError('Excel 한 시트의 최대 행 수를 초과합니다. 파일을 나눠 통합하세요.')
-                    append_row(sheet,row[:len(header)]);count+=1
+                    sheet=wb.create_sheet(name)
+                    nonempty=0
+                    for row in stream:
+                        if sheet._current_row>=1048576:raise ValueError(f'{path.name}: Excel 한 시트의 최대 행 수를 초과했습니다.')
+                        append_row(sheet,row)
+                        if any(text(v) for v in row):nonempty+=1
+                    if not nonempty:raise ValueError(f'{path.name}: 첫 시트에 데이터가 없습니다.')
+                    count+=nonempty-1
+            except xlrd.XLRDError as exc:
+                raise ValueError(f'{path.name}: XLS 시트를 읽을 수 없습니다. Excel에서 .xlsx로 다시 저장한 뒤 통합하세요.') from exc
             finally:stream.close()
         for sheet in wb:format_sheet(sheet)
         save_atomic(wb,target)

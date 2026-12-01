@@ -57,8 +57,29 @@ def _enable_extended_legacy_rows(wb):
     return wb
 
 
+def _align_legacy_sheet_starts(wb):
+    """Some BIFF8 exporters insert complete BLANK records between EOF and worksheet BOF."""
+    if wb.biff_version != 80:
+        return
+    data = wb.mem
+    positions = wb._sh_abs_posn
+    offsets = sorted(set(positions) | {wb.base + wb.stream_len})
+    limits = dict(zip(offsets, offsets[1:]))
+    for index, start in enumerate(positions):
+        if start < wb.base + 4 or data[start-4:start] != b'\x0a\x00\x00\x00':
+            continue
+        pos = start
+        end = limits.get(start, start)
+        # BIFF8 BLANK is a four-byte record header followed by row, column and XF.
+        while pos + 10 <= end and data[pos:pos+4] == b'\x01\x02\x06\x00':
+            pos += 10
+        if pos != start and pos + 20 <= end and data[pos:pos+8] == b'\x09\x08\x10\x00\x00\x06\x10\x00':
+            positions[index] = pos
+
+
 def open_legacy_workbook(path):
     wb = _enable_extended_legacy_rows(xlrd.open_workbook(str(path), on_demand=True, logfile=io.StringIO()))
+    _align_legacy_sheet_starts(wb)
     # 구형 학사 내보내기는 CODEPAGE를 생략한다. Unicode XLS와 명시된 인코딩은 유지한다.
     if wb.biff_version < 80 and wb.codepage is None:
         candidate = None
