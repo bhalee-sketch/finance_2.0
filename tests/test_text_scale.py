@@ -22,8 +22,11 @@ class TextScaleTests(unittest.TestCase):
                 launcher.customize();window=launcher.settings_window;spins=controls(window)
                 self.assertFalse(window._q.findChildren(q.W.QSlider))
                 self.assertEqual(set(spins),{'투명도','메뉴 크기','시스템 제목 및 메뉴','메뉴 안 설명','실제 데이터'})
-                spins['시스템 제목 및 메뉴'].setValue(14);spins['메뉴 안 설명'].setValue(10);spins['실제 데이터'].setValue(16);pump()
-                self.assertEqual(launcher.preferences['text_sizes'],{'system':14,'description':10,'data':16})
+                spins['시스템 제목 및 메뉴'].setValue(14);spins['메뉴 안 설명'].setValue(10);spins['실제 데이터'].setValue(16)
+                expected={'system':14,'description':10,'data':16}
+                deadline=time.monotonic()+5
+                while launcher.preferences['text_sizes']!=expected and time.monotonic()<deadline:pump()
+                self.assertEqual(launcher.preferences['text_sizes'],expected)
                 label=q.ttk.Label(root,text='설명');label.pack()
                 menu=q.ttk.Button(root,text='메뉴');menu.pack()
                 tree=q.ttk.Treeview(root,columns=['값']);tree.pack();tree.insert('','end',values=['데이터'])
