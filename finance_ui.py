@@ -88,9 +88,25 @@ def compact_combo(box,values):
 
 def open_merge(parent,desktop,center,open_file,ledger=False):
     title='원장통합' if ledger else '재무제표 Excel 통합'
+    description=('동일한 첫 행 헤더 아래 모든 파일의 데이터를 한 시트에 연결합니다.' if ledger else
+                 '각 파일의 첫 번째 시트를 파일명으로 된 별도 시트에 통합합니다.')
+    def combine(sources,target):
+        path,count=merge_excel(sources,target,ledger)
+        return path,count,[]
+    return merge_window(parent,desktop,center,open_file,title,description,combine,
+                        '선택 순서대로 통합' if ledger else '회계단위 / 재무제표 구분 순으로 통합')
+
+
+def open_prepaid_tax_merge(parent,desktop,center,open_file):
+    from finance_data import merge_prepaid_tax
+    return merge_window(parent,desktop,center,open_file,'선급법인세 통합',
+                        '첫 시트의 제목행을 제외하고 B·D·E·F·H·I·J·K·L열을 모읍니다. 파일명은 회계단위로 표시합니다.',
+                        merge_prepaid_tax,'선택 순서대로 통합')
+
+
+def merge_window(parent,desktop,center,open_file,title,description,combine,order):
     window,body,status,jobs=shell(parent,title,center);sources=[]
-    ttk.Label(body,text='동일한 첫 행 헤더 아래 모든 파일의 데이터를 한 시트에 연결합니다.' if ledger else
-              '각 파일의 첫 번째 시트를 파일명으로 된 별도 시트에 통합합니다.',style='Section.TLabel').pack(anchor='w',pady=8)
+    ttk.Label(body,text=description,style='Section.TLabel').pack(anchor='w',pady=8)
     ttk.Label(body,text='원본은 변경하지 않습니다. XLS · XLSX · XLSM 지원 · 수식은 저장된 계산값을 가져옵니다.',style='Muted.TLabel').pack(anchor='w')
     bar=ttk.Frame(body);bar.pack(fill='x',pady=12)
     tree=table(body,['파일','위치'])
@@ -103,7 +119,7 @@ def open_merge(parent,desktop,center,open_file,ledger=False):
         for i,p in enumerate(sources):
             iid=tree.insert('','end',iid=str(i),values=[p.name,str(p.parent)])
             checked_files.set_checked(iid,p not in old.values() or p in checked)
-        status.set(f'{len(sources)}개 파일 · 선택 순서대로 통합' if ledger else f'{len(sources)}개 파일 · 회계단위 / 재무제표 구분 순으로 통합')
+        status.set(f'{len(sources)}개 파일 · {order}')
     def add():
         names=filedialog.askopenfilenames(parent=window,initialdir=str(desktop()/'settings'),filetypes=FILETYPES)
         add_paths(names)
@@ -114,34 +130,38 @@ def open_merge(parent,desktop,center,open_file,ledger=False):
         sources.extend(valid)
         render()
         if rejected:messagebox.showwarning('파일 확인','Excel 파일(.xls/.xlsx/.xlsm)만 추가할 수 있습니다.\n'+'\n'.join(rejected),parent=window)
-    if ledger:
-        drop=ttk.Label(bar,text='Excel 파일을 이 창으로 끌어 놓으세요.',style='Accent.TLabel');drop.pack(side='right',padx=10)
-        def dropped(event):
-            if jobs.busy:return 'none'
-            try:add_paths(window.tk.splitlist(event.data))
-            except (tk.TclError,ValueError) as e:messagebox.showerror('파일 추가',str(e),parent=window)
-            return 'copy'
-        try:
-            DND_FILES='DND_Files'
-            for widget in (window,tree,drop):
-                widget.drop_target_register(DND_FILES);widget.dnd_bind('<<Drop>>',dropped)
-        except (ImportError,AttributeError,tk.TclError):
-            drop.configure(text='파일 추가 사용 · 드래그 지원은 최신 실행 파일로 재실행하세요.')
+    drop=ttk.Label(bar,text='Excel 파일을 이 창으로 끌어 놓으세요.',style='Accent.TLabel');drop.pack(side='right',padx=10)
+    def dropped(event):
+        if jobs.busy:return 'none'
+        try:add_paths(window.tk.splitlist(event.data))
+        except (tk.TclError,ValueError) as e:messagebox.showerror('파일 추가',str(e),parent=window)
+        return 'copy'
+    try:
+        DND_FILES='DND_Files'
+        for widget in (window,tree,drop):
+            widget.drop_target_register(DND_FILES);widget.dnd_bind('<<Drop>>',dropped)
+    except (ImportError,AttributeError,tk.TclError):
+        drop.configure(text='파일 추가 사용 · 드래그 지원은 최신 실행 파일로 재실행하세요.')
     def remove():
         for i in sorted([int(i) for i in checked_files()],reverse=True):sources.pop(i)
         render()
     def execute():
         if not sources:messagebox.showinfo(title,'통합할 파일을 추가하세요.',parent=window);return
-        target=target_file(window,sources[0].parent,'원장통합' if ledger else '재무제표 Excel 통합')
+        target=target_file(window,sources[0].parent,title)
         if not target:return
         selected=[sources[int(i)] for i in checked_files()]
         if not selected:messagebox.showinfo(title,'통합할 파일에 체크하세요.',parent=window);return
         def done(result):
-            saved(window,status,open_file,result[0]);status.set(f'{len(selected)}개 파일 · 데이터 {result[1]:,}행 통합 완료: {result[0]}')
-        jobs.run(lambda:merge_excel(selected,target,ledger),done)
+            path,count,skipped=result
+            if skipped:messagebox.showwarning('일부 파일 제외','다음 파일을 제외하고 통합했습니다.\n'+'\n'.join(skipped),parent=window)
+            saved(window,status,open_file,path)
+            exclusions=f' · 제외 {len(skipped)}개' if skipped else ''
+            status.set(f'{len(selected)-len(skipped)}개 파일 · 데이터 {count:,}행 통합 완료{exclusions} · {path}')
+        jobs.run(lambda:combine(selected,target),done)
     for label,command in [('파일 추가',add),('체크 파일 제거',remove),('통합 · 저장',execute)]:
         button=ttk.Button(bar,text=label,command=command);button.pack(side='left',padx=(0,8));jobs.controls.append(button)
     tree.column('파일',width=380);tree.column('위치',width=650)
+    return window
 
 
 def open_other_tasks(parent,desktop,center,open_file):

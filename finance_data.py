@@ -1,5 +1,6 @@
 """원장 조회·Excel 통합. 원본은 읽기만 하며 문자열 수식은 실행하지 않는다."""
 from collections import defaultdict
+from contextlib import closing
 from datetime import datetime, date
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -219,11 +220,16 @@ def export_ledger(records,target,level='목',include_summary=True):
     return save_atomic(wb,target)
 
 
-def merge_excel(sources,target,ledger=False):
+def merge_paths(sources,target):
     sources=[Path(p) for p in sources];target=Path(target)
     if not sources:raise ValueError('통합할 파일을 선택하세요.')
     if len({p.resolve() for p in sources}) != len(sources):raise ValueError('같은 파일이 중복 선택되었습니다.')
     if target.resolve() in {p.resolve() for p in sources}:raise ValueError('결과 파일은 원본과 다른 이름으로 저장하세요.')
+    return sources,target
+
+
+def merge_excel(sources,target,ledger=False):
+    sources,target=merge_paths(sources,target)
     wb=Workbook();wb.remove(wb.active);headers=None;count=0
     # 기존 재무제표 통합기의 단위 → 구분 순서를 유지한다.
     def order(p):
@@ -256,3 +262,44 @@ def merge_excel(sources,target,ledger=False):
         save_atomic(wb,target)
     finally:wb.close()
     return target,count
+
+
+def merge_prepaid_tax(sources,target):
+    sources,target=merge_paths(sources,target)
+    headers=('회계단위','연월일','예적금명','예치기관','사업자번호','세율',
+             '과세표준(수입이자)','선급법인세','법인지방소득세','수입계정')
+    indices=(1,3,4,5,7,8,9,10,11)
+    wb=Workbook()
+    sheet=wb.active
+    sheet.title='선급법인세_통합'
+    append_row(sheet,headers)
+    count=0
+    skipped=[]
+    try:
+        for path in sources:
+            # Validate the complete source before appending any of its rows.
+            data=[]
+            has_required_columns=False
+            try:
+                with closing(rows(path)) as stream:
+                    for number,row in enumerate(stream,1):
+                        if not has_required_columns:
+                            has_required_columns=any(text(v) for v in row[indices[-1]:])
+                        if number>1 and any(text(v) for v in row):
+                            data.append([path.stem]+[row[i] if i<len(row) else None for i in indices])
+                if not has_required_columns:raise ValueError('L열까지의 자료가 필요합니다.')
+                if not data:raise ValueError('제목행 아래에 데이터가 없습니다.')
+            except Exception as exc:
+                skipped.append(f'{path.name} · {exc}')
+                continue
+            if count+len(data)>1048575:raise ValueError('Excel 한 시트의 최대 행 수를 초과했습니다.')
+            for values in data:append_row(sheet,values)
+            count+=len(data)
+        if not count:raise ValueError('통합할 데이터가 없습니다.\n'+'\n'.join(skipped))
+        format_sheet(sheet)
+        for i,width in enumerate((13,10,47,13,15.88,4.6,18,22.13,14.5,17.25),1):
+            column=sheet.column_dimensions[get_column_letter(i)]
+            column.width=max(column.width,width)
+        save_atomic(wb,target)
+    finally:wb.close()
+    return target,count,skipped
