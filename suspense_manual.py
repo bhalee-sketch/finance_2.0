@@ -85,6 +85,30 @@ def apply_manual_match(result,updated):
     return output
 
 
+def release_matches(result,settings,group_ids):
+    if not result['validation']['ok']:raise ValueError('검산을 통과한 결과에서 매칭을 취소하세요.')
+    groups=result['groups']
+    removed=[group for group in groups if group.id in group_ids]
+    if not removed or {group.id for group in removed}!=set(group_ids):
+        raise ValueError('매칭내역에서 취소할 매칭을 선택하세요.')
+    kept=[group for group in groups if group.id not in group_ids]
+    validation=validate(result['ledger']['rows'],kept)
+    if not validation['ok']:raise ValueError('매칭 취소 후 잔액 검산에 실패했습니다.')
+    ids=set().union(*(g.ids for g in removed))
+    updated=deepcopy(settings)
+    event=action(updated,result['ledger'],ids,'release','사용자 직접 취소','선택한 매칭 그룹 전체 해제')
+    event.update(hold_unmatched=True,groups=sorted(group_ids))
+    output=dict(result,groups=kept,validation=validation,settings=updated)
+    for field in ('generation_incomplete','optimization_incomplete','incomplete'):
+        output[field]=[row for row in result.get(field,[]) if row not in ids]
+    for field in ('candidates','suggestions'):
+        output[field]=[g for g in result.get(field,[]) if g.ids.isdisjoint(ids)]
+    output['search_status']={g.id:result.get('search_status',{}).get(g.id,'선택 완료') for g in kept}
+    output['residual_recheck_groups']=[gid for gid in result.get('residual_recheck_groups',[]) if gid not in group_ids]
+    output['history']=result.get('history',[])+[('매칭 취소',','.join(sorted(g.ids)),g.id) for g in removed]
+    return output
+
+
 def open_match(parent,result,settings,center,on_save,preselected=()):
     import qt_ui as tk
     from qt_ui import ttk,messagebox
@@ -176,42 +200,56 @@ def open_reassignment(parent,result,settings,center,on_save,preselected=()):
     from qt_ui import ttk,messagebox
     from statement_ui import table
     from ui_theme import dark_titlebar
-    dialog=tk.Toplevel(parent);dialog.title('매칭 건 교체 · 수동 재배정');dialog.transient(parent)
-    dark_titlebar(dialog);center(dialog,1250,750)
+    dialog=tk.Toplevel(parent,show_on_create=False);dialog.title('매칭 건 교체 · 수동 재배정');dialog.transient(parent)
+    dark_titlebar(dialog)
+    screen=parent._q.screen().availableGeometry()
+    width=min(1840,screen.width()-32);height=min(970,screen.height()-64)
+    center(dialog,width,height)
+    dialog._q.move(screen.center()-dialog._q.rect().center())
     outer=ttk.Frame(dialog,padding=12);outer.pack(fill='both',expand=True)
-    ttk.Label(outer,text='왼쪽에서 새로 연결할 잔여 거래, 오른쪽에서 대신 뺄 기존 매칭 거래를 선택하세요. 같은 차변/대변끼리 교체합니다.').pack(anchor='w')
-    query=tk.StringVar();bar=ttk.Frame(outer);bar.pack(fill='x',pady=6)
+    outer.columnconfigure(0,weight=1);outer.rowconfigure(2,weight=1)
+    ttk.Label(outer,text='왼쪽에서 새로 연결할 잔여 거래를, 오른쪽에서 교체할 기존 거래를 선택하세요.').grid(row=0,column=0,sticky='w')
+    query=tk.StringVar();bar=ttk.Frame(outer);bar.grid(row=1,column=0,sticky='ew')
     ttk.Label(bar,text='부서·거래선·적요 검색').pack(side='left');entry=ttk.Entry(bar,textvariable=query,width=35);entry.pack(side='left',padx=6)
-    panes=ttk.Panedwindow(outer,orient='horizontal');panes.pack(fill='both',expand=True)
+    panes=ttk.Panedwindow(outer,orient='horizontal');panes.grid(row=2,column=0,sticky='nsew')
+    panes._q.setChildrenCollapsible(False)
     trees={};byid={t.row_id:t for t in result['ledger']['rows']};chosen={};matched={}
     for key,title in (('incoming','새로 연결할 미매칭 잔여'),('outgoing','교체할 기존 매칭 거래')):
         frame=ttk.Frame(panes);panes.add(frame,weight=1);ttk.Label(frame,text=title).pack(anchor='w')
         tree=table(frame,('원본행','구분','회계일자','부서','거래선','적요','금액','매칭번호'));trees[key]=tree
         tree.configure(selectmode='browse')
+        if key=='incoming':
+            tree.configure(displaycolumns=tuple(c for c in tree['columns'] if c!='매칭번호'))
         for c in tree['columns']:tree.column(c,width=100,stretch=False)
         tree.column('원본행',width=60,anchor='center');tree.column('구분',width=55,anchor='center');tree.column('적요',width=260);tree.column('금액',width=130,anchor='e')
-    preview=tk.StringVar(value='양쪽 거래를 선택하면 교체 전후 내역이 표시됩니다.')
-    ttk.Label(outer,textvariable=preview,wraplength=1180,justify='left').pack(fill='x',pady=10)
+    panes._q.setSizes([width//2,width//2])
+    footer=ttk.Frame(outer);footer.grid(row=3,column=0,sticky='ew')
+    footer.columnconfigure(0,weight=1)
+    preview=tk.Text(footer,state='disabled')
+    preview.grid(row=0,column=0,sticky='ew')
+    preview._q.setFixedHeight(3*preview._q.fontMetrics().lineSpacing()+14)
+    prompt='양쪽 거래를 선택하면 교체 전후 내역이 표시됩니다.'
+    actions=ttk.Frame(footer);actions.grid(row=0,column=1)
     def update(event=None):
         incoming=trees['incoming'].selection();outgoing=trees['outgoing'].selection()
         if not incoming or not outgoing:
-            chosen.clear();save.configure(state='disabled');return
+            chosen.clear();preview._q.setPlainText(prompt);save.configure(state='disabled');return
         new=incoming[0];group,old=matched[outgoing[0]]
         try:updated=prepare_reassignment(result,settings,group.id,old,new)
         except ValueError as exc:
-            chosen.clear();preview.set(str(exc));save.configure(state='disabled');return
+            chosen.clear();preview._q.setPlainText(str(exc));save.configure(state='disabled');return
         amount=updated['actions'][-1]['reassignment']['amount'];chosen['settings']=updated
-        others=[f'{byid[i].row}행 {byid[i].counterparty}' for i in ordered_ids(group.ids-{old})]
-        preview.set(f'교체 전: {byid[old].row}행 {byid[old].counterparty} → 교체 후: {byid[new].row}행 {byid[new].counterparty} ({amount:,}원)\n'
-                    f'유지할 연결 상대: {", ".join(others)}\n{byid[old].row}행은 {amount:,}원이 잔여로 돌아갑니다. 다른 매칭은 재검증하지 않습니다.')
+        others=[f'{byid[i].row_label}행 {byid[i].counterparty}' for i in ordered_ids(group.ids-{old})]
+        preview._q.setPlainText(f'교체 전: {byid[old].row_label}행 {byid[old].counterparty} → 교체 후: {byid[new].row_label}행 {byid[new].counterparty} ({amount:,}원)\n'
+                    f'유지할 연결 상대: {", ".join(others)}\n{byid[old].row_label}행은 {amount:,}원이 잔여로 돌아갑니다. 다른 매칭은 재검증하지 않습니다.')
         save.configure(state='normal')
     def ordered_ids(ids):return sorted(ids,key=lambda i:(byid[i].day,byid[i].row))
     def populate(event=None):
-        chosen.clear();matched.clear()
+        chosen.clear();matched.clear();preview._q.setPlainText(prompt)
         for tree in trees.values():tree.delete(*tree.get_children())
         needle=query.get().strip().casefold()
         def passes(t):return needle in f'{t.department} {t.counterparty} {t.description} {t.row}'.casefold()
-        def values(t,amount,group=''):return (t.row,'차변' if t.side=='D' else '대변',t.day.isoformat(),t.department,t.counterparty,t.description,f'{amount:,}',group)
+        def values(t,amount,group=''):return (t.row_label,'차변' if t.side=='D' else '대변',t.day.isoformat(),t.department,t.counterparty,t.description,f'{amount:,}',group)
         for t in sorted(byid.values(),key=lambda t:(t.day,t.row)):
             residual=sum(result['validation']['residual'][t.row_id])
             if t.side and residual>0 and passes(t):trees['incoming'].insert('','end',iid=t.row_id,values=values(t,residual))
@@ -226,12 +264,12 @@ def open_reassignment(parent,result,settings,center,on_save,preselected=()):
     def commit():
         if not chosen:return
         if on_save(chosen['settings']) is not False:dialog.destroy()
-    save=ttk.Button(outer,text='교체 저장',command=commit,state='disabled');save.pack(side='right')
-    ttk.Button(outer,text='취소',command=dialog.destroy).pack(side='right',padx=8)
+    save=ttk.Button(actions,text='교체 저장',command=commit,state='disabled');save.pack(side='right')
+    ttk.Button(actions,text='취소',command=dialog.destroy).pack(side='right',padx=8)
     ttk.Button(bar,text='검색',command=populate).pack(side='left');entry.bind('<Return>',populate)
     for tree in trees.values():tree.bind('<<TreeviewSelect>>',update)
     populate()
     for identity in preselected:
         if trees['incoming'].exists(identity):trees['incoming'].selection_set(identity);trees['incoming'].see(identity);break
-    dialog.grab_set()
+    dialog.deiconify();dialog.grab_set()
     return dialog

@@ -7,7 +7,7 @@ import qt_ui as tk
 from qt_ui import ttk,filedialog,messagebox
 from suspense_data import load_ledger,sheet_names,FIELDS,parse_date
 from suspense_engine import run,Cancelled,validate,Candidate
-from suspense_manual import open_match,open_reassignment,apply_manual_match
+from suspense_manual import open_match,open_reassignment,apply_manual_match,release_matches
 from suspense_store import load_settings,save_settings,action,add_alias,change_counterparty_rule
 from suspense_export import summary,department_rows,ordered_group,export_visible_view
 from result_paths import result_path
@@ -203,7 +203,7 @@ def open_suspense(parent,desktop,center,open_file,account_name='가수금'):
         def row(t,g=None,kind='거래'):
             residual=v['residual'][t.row_id]
             state=g.state if g else '탐색 미완료' if t.row_id in result['incomplete'] else '미매칭'
-            return {'ids':{t.row_id},'group':g,'values':(kind,g.id if g else '',state,g.kind if g else '',t.voucher,t.day.isoformat(),t.department,t.counterparty,f'{t.debit:,}',f'{t.credit:,}',t.description,t.row,f"{v['allocations'].get(t.row_id,0):,}",f'{residual[0]:,}',f'{residual[1]:,}',result.get('search_status',{}).get(g.id,'') if g else state)}
+            return {'ids':{t.row_id},'group':g,'values':('전기이월' if t.row<0 else kind,g.id if g else '',state,g.kind if g else '',t.voucher,t.day.isoformat(),t.department,t.counterparty,f'{t.debit:,}',f'{t.credit:,}',t.description,t.row_label,f"{v['allocations'].get(t.row_id,0):,}",f'{residual[0]:,}',f'{residual[1]:,}',result.get('search_status',{}).get(g.id,'') if g else state)}
         if tab=='매칭내역':
             return [row(t,g) for t,g in visible_matching_rows(result,tab,passes)]
         if tab=='미매칭 잔여':
@@ -220,8 +220,8 @@ def open_suspense(parent,desktop,center,open_file,account_name='가수금'):
                 settled=v['allocations'].get(t.row_id,0) if t.side==opening_side else settlement_residual
                 out.append({'ids':{t.row_id},'group':owner.get(t.row_id),'values':(len(out)+1,'☑' if t.row_id in checked else '☐',t.unit,raw(t,'부서코드') or t.department,t.day.isoformat(),raw(t,'거래처코드'),t.counterparty,t.description,f'{amount:,}',f'{settled:,}',f'{opening_residual-settlement_residual:,}',t.account)})
             return out
-        if tab in ('원본 전체','미매칭 잔여'):
-            return [row(t,owner.get(t.row_id)) for t in result['ledger']['rows'] if passes(t) and (tab=='원본 전체' or t.row_id not in owner or any(v['residual'][t.row_id]))]
+        if tab=='원본 전체':
+            return [row(t,owner.get(t.row_id)) for t in result['ledger']['rows'] if t.row>0 and passes(t)]
         if tab=='검토 후보':
             return [{'ids':set(g.ids),'group':g,'values':(g.id,g.kind,g.state,g.score,sum(byid[i].credit for i in g.ids),sum(byid[i].debit for i in g.ids),','.join(str(byid[i].row) for i in sorted(g.ids)),' / '.join(g.reasons))} for g in result['suggestions'] if any(passes(byid[i]) for i in g.ids)]
         if tab=='매칭 그룹검산':
@@ -314,7 +314,7 @@ def open_suspense(parent,desktop,center,open_file,account_name='가수금'):
             rivals=[c.id for c in result['candidates'] if c.id!=g.id and c.ids&g.ids]
             lines+=['경쟁 후보: '+', '.join(rivals)]
         for identity in sorted(ids,key=lambda i:(byid[i].side!='C',byid[i].day,byid[i].voucher,byid[i].row)):
-            t=byid[identity];lines+=['',f'{t.row_id} / {t.sheet} {t.row}행',f'{t.voucher} | {t.day} | {t.department} | {t.counterparty}',f'차변 {t.debit:,} / 대변 {t.credit:,} / 잔여 {result["validation"]["residual"][identity]}',f'계좌 {t.account} / 회계 {t.unit} / 대상 월 {t.months} / 기간 {t.period}',t.description,'원본: '+repr(t.raw)]
+            t=byid[identity];lines+=['',f'{t.row_id} / {t.sheet} {t.row_label}행',f'{t.voucher} | {t.day} | {t.department} | {t.counterparty}',f'차변 {t.debit:,} / 대변 {t.credit:,} / 잔여 {result["validation"]["residual"][identity]}',f'계좌 {t.account} / 회계 {t.unit} / 대상 월 {t.months} / 기간 {t.period}',t.description,'사용자 등록 전기이월 미수금' if t.row<0 else '원본: '+repr(t.raw)]
         box.insert('1.0','\n'.join(lines));box.configure(state='disabled')
     for tree in trees.values():tree.bind('<Double-1>',detail)
     from loading_ui import watch_loading
@@ -346,27 +346,44 @@ def open_suspense(parent,desktop,center,open_file,account_name='가수금'):
             except queue.Empty:window.after(100,poll)
         window.after(100,poll)
     def progress(stage,current,total):messages.put(('progress',f'{stage} · {current:,}/{total:,}'))
-    def execute(updated=None,reuse=False):
+    def opening_text(metrics):
+        return f"전기이월 {metrics['전기이월 등록액']:,}원 · " if receivable else ''
+    def execute(updated=None,reuse=False,base_ledger=None):
         if busy:return
         if not path.get() or not sheet.get():messagebox.showinfo('원장 선택','원장 파일과 시트를 선택하세요.',parent=window);return
         snapshot=deepcopy(updated if updated is not None else settings);filename=path.get();sheetname=sheet.get()
-        ledger=result['ledger'] if reuse and result else None
+        ledger=base_ledger or (result['ledger'] if reuse and result else None)
         def work():return run(ledger or load_ledger(filename,sheetname,account_name),snapshot,progress,cancel.is_set)
         def done(value):
             nonlocal result,settings,baseline
-            result=value;baseline=None
+            if updated is not None and not value['validation']['ok']:
+                raise ValueError('잔액 검산에 실패하여 변경 내용을 저장하지 않았습니다.')
             if value['validation']['ok']:
                 snapshot.setdefault('previous',{})[value['ledger']['hash']]=[sorted(c.ids) for c in value['groups']]
                 save_settings(settings_path,snapshot);settings=snapshot
+            result=value;baseline=None;checked.clear()
             metrics=dict(summary(value))
             overview.set(
                 f"추출 기준 {value['ledger']['account_filter']} · 회계일자순\n"
                 f"원본 {metrics['원본 거래 건수']:,}건 · 자동 {metrics['자동매칭 행 수']:,}행 · 조건부 {metrics['조건부매칭 행 수']:,}행 · 승인 {metrics['사용자 승인 행 수']:,}행 · 미매칭 {metrics['미매칭 고유 행 수']:,}행\n"
                 f"정산 {metrics['정산 그룹 수']:,}그룹 · 연결률 {metrics['전체 연결률(조건부 포함)']} · 검산 {metrics['검산']} · 탐색 미완료 {metrics['탐색 미완료 행']:,}행\n"
-                f"차변 {metrics['원본 차변합계']:,}원 · 대변 {metrics['원본 대변합계']:,}원 · 잔여 순대차(차변−대변) {metrics['잔여 순대차잔액(차변−대변)']:,}원")
+                f"{opening_text(metrics)}차변 {metrics['원본 차변합계']:,}원 · 대변 {metrics['원본 대변합계']:,}원 · 잔여 순대차(차변−대변) {metrics['잔여 순대차잔액(차변−대변)']:,}원")
             refresh();status.set('검산 실패 — 정상 완료가 아닙니다.' if not value['validation']['ok'] else '탐색 미완료가 있습니다. 조건부매칭·미매칭 잔여를 확인하세요.' if value['incomplete'] else '검산 완료 · 조건부매칭은 회계상 정산 확정이 아닙니다.')
         launch(work,done)
     button(source,'정산검증 실행',execute).configure(style='Primary.TButton')
+    if receivable:
+        def manage_opening():
+            from receivable_opening import open_editor
+            if busy:return
+            filename=path.get();sheetname=sheet.get()
+            if not filename or not sheetname:
+                messagebox.showinfo('전기이월 미수금','적용할 원장 파일과 시트를 먼저 선택하세요.',parent=window);return
+            def show(ledger):
+                try:open_editor(window,ledger,settings,lambda updated:execute(updated,base_ledger=ledger),center)
+                except ValueError as error:messagebox.showerror('전기이월 미수금',str(error),parent=window)
+            if result:show(result['ledger'])
+            else:launch(lambda:load_ledger(filename,sheetname,account_name),show)
+        button(source,'전기이월 미수금 등록',manage_opening)
     def form(title,fields,callback,save_text="저장 및 재검증"):
         dialog=tk.Toplevel(window);dialog.title(title);dialog.transient(window);dark_titlebar(dialog)
         center(dialog,780,min(700,100+len(fields)*42))
@@ -413,19 +430,34 @@ def open_suspense(parent,desktop,center,open_file,account_name='가수금'):
     button(rule_filters,'거래처 등록',alias)
     button(rule_filters,'선택 변경',edit_rule)
     button(rule_filters,'선택 삭제',delete_rule)
-    def save_manual(updated):
+    def persist_match(new_result,updated,message):
         nonlocal result,settings,baseline
         try:
-            new_result=apply_manual_match(result,updated)
             updated.setdefault('previous',{})[result['ledger']['hash']]=[sorted(g.ids) for g in new_result['groups']]
             save_settings(settings_path,updated)
         except (OSError,ValueError) as exc:
             messagebox.showerror('매칭 저장',str(exc),parent=window);return False
         result=new_result;settings=updated;baseline=None;checked.clear()
         metrics=dict(summary(result))
-        overview.set(f"원본 {metrics['원본 거래 건수']:,}건 · 사용자 승인 {metrics['사용자 승인 행 수']:,}행 · 잔여 {metrics['잔여 금액이 있는 행 수']:,}건 · 검산 {metrics['검산']} · {net_title} {result['validation']['net'] if receivable else -result['validation']['net']:,}원")
-        refresh();status.set('선택 거래 매칭을 저장했습니다. 매칭내역에서 연결 내역을 확인할 수 있습니다. 다른 자동 연결은 재검증하지 않았습니다.')
+        overview.set(f"원본 {metrics['원본 거래 건수']:,}건 · 사용자 승인 {metrics['사용자 승인 행 수']:,}행 · 잔여 {metrics['잔여 금액이 있는 행 수']:,}건 · 검산 {metrics['검산']} · {opening_text(metrics)}{net_title} {result['validation']['net'] if receivable else -result['validation']['net']:,}원")
+        refresh();status.set(message)
         return True
+    def save_manual(updated):
+        try:new_result=apply_manual_match(result,updated)
+        except ValueError as exc:
+            messagebox.showerror('매칭 저장',str(exc),parent=window);return False
+        return persist_match(new_result,updated,'선택 거래 매칭을 저장했습니다.')
+    def cancel_match():
+        if busy:return
+        if not result or active()!='매칭내역' or not selected():
+            messagebox.showinfo('매칭 취소','매칭내역 탭에서 취소할 거래를 선택하세요.',parent=window);return
+        groups={item['group'].id:item['group'] for item in selected()}
+        count=sum(len(g.ids) for g in groups.values())
+        if not messagebox.askyesno('매칭 취소',f'선택한 매칭 {len(groups):,}그룹의 거래 {count:,}건을 미매칭 잔여로 돌릴까요?\n다시 검증해도 직접 매칭할 때까지 미매칭으로 유지됩니다.',parent=window):return
+        try:new_result=release_matches(result,settings,set(groups))
+        except ValueError as exc:
+            messagebox.showerror('매칭 취소',str(exc),parent=window);return
+        persist_match(new_result,new_result['settings'],f'{len(groups):,}개 매칭을 취소했습니다. 미매칭 잔여에서 거래를 확인하세요.')
     def manual_match():
         if result is None or busy:return
         if not result['validation']['ok']:
@@ -440,6 +472,7 @@ def open_suspense(parent,desktop,center,open_file,account_name='가수금'):
         open_reassignment(window,result,settings,center,save_manual,selected_ids)
     button(reviewbar,'매칭 실행',manual_match)
     button(reviewbar,'매칭 건 교체',reassign)
+    button(reviewbar,'매칭 취소',cancel_match)
     button(filters,'매칭내역 보기',detail)
     def register_exception():
         from suspense_exceptions import open_registration

@@ -23,7 +23,7 @@ def result_rows(result,groups=None,unmatched=False):
         state=group.state if group else '탐색 미완료' if t.row_id in result['incomplete'] else '미매칭'
         return [t.voucher,t.day.isoformat(),t.department,t.counterparty,t.debit,t.credit,t.description,
                 t.debit-t.credit,group.id if group else '',state,group.kind if group else '',
-                ' / '.join(group.reasons if group else t.warnings),t.row,t.account,t.unit,
+                ' / '.join(group.reasons if group else t.warnings),t.row_label,t.account,t.unit,
                 str(t.months or t.period or ''),group.score if group else '', '사용자 승인' if group and group.state=='사용자 승인' else '필요' if state!='자동매칭' else '자동 판정',
                 t.row_id,validation['allocations'].get(t.row_id,0),residual[0],residual[1],result.get('search_status',{}).get(group.id,'') if group else state]
     if unmatched:
@@ -51,12 +51,14 @@ def summary(result):
     rows=result['ledger']['rows'];groups=result['groups'];v=result['validation'];counts=Counter()
     used=set()
     for group in groups:counts[group.state]+=len(group.ids);used.update(group.ids)
+    opening=[t for t in rows if t.row<0]
+    opening_total=sum(t.debit for t in opening)
     residual_count=sum(bool(d or c) for d,c in v['residual'].values())
-    return [('규칙 버전',result['version']),('입력 SHA256',result['ledger']['hash']),('원본 거래 건수',len(rows)),('선택 시트 전체 행',result['ledger'].get('source_count',len(rows))),('계정 추출 기준',result['ledger'].get('account_filter','선택 시트 전체')),
+    return [('규칙 버전',result['version']),('입력 SHA256',result['ledger']['hash']),('원본 거래 건수',len(rows)-len(opening)),('전기이월 등록액',opening_total),('선택 시트 전체 행',result['ledger'].get('source_count',len(rows))),('계정 추출 기준',result['ledger'].get('account_filter','선택 시트 전체')),
             ('자동매칭 행 수',counts['자동매칭']),('조건부매칭 행 수',counts['조건부매칭']),('사용자 승인 행 수',counts['사용자 승인']),
             ('검토후보 그룹 수',len(result['suggestions'])),('미매칭 고유 행 수',len(rows)-len(used)),('잔여 금액이 있는 행 수',residual_count),
             ('정산 그룹 수',len(groups)),('전체 연결률(조건부 포함)',f'{len(used)/max(1,len(rows))*100:.2f}%'),
-            ('원본 차변합계',v['debit']),('원본 대변합계',v['credit']),('잔여 순대차잔액(차변−대변)',v['net']),
+            ('원본 차변합계',v['debit']-opening_total),('원본 대변합계',v['credit']),('잔여 순대차잔액(차변−대변)',v['net']),
             ('탐색 미완료 행',len(result['incomplete'])),('검산','통과' if v['ok'] else '실패'),
             ('처리 상태','탐색 미완료·검토 필요' if result['incomplete'] else '검산 완료·조건부는 확정 아님')]
 
@@ -203,7 +205,7 @@ def export_unmatched(result,path):
         if state=='탐색 미완료':reason='탐색 범위·충돌 최적화 제한: 정산 불가로 확정한 거래가 아닙니다.'
         elif state=='부분정산 잔여':reason='승인 배분 후 남은 금액입니다.'
         elif not reason:reason='경쟁·미선택 후보가 있어 연결하지 않았습니다.' if candidate_counts[t.row_id] else '현재 조건에서 대응 거래를 찾지 못했습니다.'
-        ws.append([t.voucher,t.day.isoformat(),t.department,t.counterparty,t.debit,t.credit,t.description,d,c,state,reason,t.account,t.unit,t.row,t.row_id])
+        ws.append([t.voucher,t.day.isoformat(),t.department,t.counterparty,t.debit,t.credit,t.description,d,c,state,reason,t.account,t.unit,t.row_label,t.row_id])
     for row in ws:
         for cell in row:
             if isinstance(cell.value,str):cell.data_type='s'

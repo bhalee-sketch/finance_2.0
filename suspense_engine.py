@@ -544,6 +544,9 @@ def run(ledger,settings=None,progress=lambda *_:None,cancel=lambda:False):
     from suspense_store import ensure_builtin_rules
     from copy import deepcopy
     settings=ensure_builtin_rules(deepcopy(settings or {}))
+    if ledger.get('account_name')=='미수금' and (settings.get('opening_receivables') or not ledger['rows'] or any(t.row<0 for t in ledger['rows'])):
+        from receivable_opening import with_openings
+        ledger=with_openings(ledger,settings)
     department_map={rule['source']:rule['target'] for rule in settings.get('aliases',[]) if rule.get('kind')=='department' and rule.get('approved')}
     rows=[replace(t,department=department_map[t.department]) if t.department in department_map else t for t in ledger['rows']]
     # The matcher uses credit as the opening leg. Only its working rows use
@@ -553,24 +556,30 @@ def run(ledger,settings=None,progress=lambda *_:None,cancel=lambda:False):
         rows=[replace(t,debit=t.credit,credit=t.debit) for t in rows]
     byid={t.row_id:t for t in rows}
     progress('A/B 정규화·의미 분석',len(rows),len(rows))
-    candidates,incomplete=generate(rows,settings.get('aliases',[]),progress,cancel)
-    generation_incomplete=set(incomplete)
-    blocked={g for e in settings.get('actions',[]) if e.get('file_hash')==ledger['hash'] for g in e.get('blocked',[])}
-    manual=[];locked=set();history=[]
-    for action in settings.get('actions',[]):
-        if action.get('file_hash')!=ledger['hash']:continue
-        if action['action']=='release':
-            removed=set(action['rows']);manual=[c for c in manual if not c.ids&removed];locked=set().union(*(c.ids for c in manual)) if manual else set();continue
-        if action['action']!='approve':continue
+    actions=[event for event in settings.get('actions',[]) if event.get('file_hash')==ledger['hash']
+             and (event.get('sheet')==ledger.get('sheet') if event.get('sheet') else any(i in byid for i in event['rows']))]
+    blocked={g for event in actions for g in event.get('blocked',[])}
+    manual=[];history=[];released=set();active_approvals=[]
+    for event in actions:
+        if event['action'] not in ('release','approve'):continue
+        ids=set(event['rows'])
+        active_approvals=[old for old in active_approvals if ids.isdisjoint(old['rows'])]
+        if event['action']=='approve':
+            active_approvals.append(event)
+            released.difference_update(ids)
+        elif event.get('hold_unmatched'):released.update(ids)
+    for action in active_approvals:
         ids=set(action['rows'])
         if not ids<=set(byid):raise ValueError('승인 원본행이 입력 파일과 일치하지 않습니다.')
-        manual=[c for c in manual if not c.ids&ids]
         if any(not byid[i].side for i in ids):raise ValueError('음수·양변·0원 행은 승인 배분 대상이 아닙니다.')
         cs=tuple(sorted(i for i in ids if byid[i].side=='C'));ds=tuple(sorted(i for i in ids if byid[i].side=='D'))
         alloc=tuple(sorted((i,int(v)) for i,v in action.get('allocations',{}).items()))
         manual.append(Candidate('U'+action['id'],cs,ds,'수동 재배정' if action.get('reassignment') else '부분정산' if alloc and any(value<byid[i].value for i,value in alloc) else '사용자 매칭',1000,('승인: '+action['approver'],'근거: '+action['reason']),'사용자 승인',alloc))
-        locked=set().union(*(c.ids for c in manual))
+    locked=set().union(*(c.ids for c in manual))
     if not validate(rows,manual)['ok']:raise ValueError('사용자 승인 배분이 검산을 통과하지 못했습니다.')
+    automatic_rows=[t for t in rows if t.row_id not in released]
+    candidates,incomplete=generate(automatic_rows,settings.get('aliases',[]),progress,cancel)
+    generation_incomplete=set(incomplete)
     progress('D/E 후보 충돌·전체 최적화',0,len(candidates))
     # Protect exact-purpose equal-amount pairs before broad aggregate combinations.
     exact_pairs=[]
@@ -594,7 +603,7 @@ def run(ledger,settings=None,progress=lambda *_:None,cancel=lambda:False):
     incomplete|=limited
     groups=manual+selected;used=set().union(*(c.ids for c in groups)) if groups else set()
     # Unallocated partial relations are proposals only: no silent completion of source rows.
-    remaining=[t for t in rows if t.row_id not in used and t.side]
+    remaining=[t for t in automatic_rows if t.row_id not in used and t.side]
     partial=[];partial_steps=0
     for c in [t for t in remaining if t.side=='C']:
         if cancel():raise Cancelled('사용자가 검증을 중단했습니다.')
@@ -623,7 +632,7 @@ def run(ledger,settings=None,progress=lambda *_:None,cancel=lambda:False):
     first_pass_count=len(groups)
     used={i for g in groups for i in g.ids}
     # A partially approved row stays protected: residual recheck never reuses its capacity.
-    residual_rows=[t for t in rows if t.row_id not in used and t.side]
+    residual_rows=[t for t in automatic_rows if t.row_id not in used and t.side]
     residual_ids={t.row_id for t in residual_rows}
     progress('G 미매칭 잔여 전용 재검증',0,len(residual_rows))
     exact_candidates,_=residual_period_candidates(residual_rows,True,cancel)
@@ -669,7 +678,7 @@ def run(ledger,settings=None,progress=lambda *_:None,cancel=lambda:False):
     candidates=list({c.id:c for c in candidates+retry_candidates}.values())
     from suspense_fifo import apply_fifo
     blocked_pairs={(c.credits[0],c.debits[0]) for c in candidates if c.id in blocked and len(c.credits)==len(c.debits)==1}
-    groups,fifo_history=apply_fifo(rows,groups,settings.get('aliases',[]),blocked_pairs,cancel,limited)
+    groups,fifo_history=apply_fifo(automatic_rows,groups,settings.get('aliases',[]),blocked_pairs,cancel,limited)
     history.extend(fifo_history)
     selected_ids={g.id for g in groups}
     suggestions=[Candidate(c.id,c.credits,c.debits,c.kind,c.score,c.reasons+(('탐색 미완료',) if c.ids&incomplete else ()), '검토후보',c.allocations) for c in candidates+partial if c.id not in selected_ids and c.id not in blocked]

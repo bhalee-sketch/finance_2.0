@@ -103,6 +103,9 @@ class Transaction:
             except ValueError:pass
 
     @property
+    def row_label(self):return self.row if self.row>0 else f'이월 {-self.row}'
+
+    @property
     def side(self):
         if self.debit>0 and self.credit==0:return 'D'
         if self.credit>0 and self.debit==0:return 'C'
@@ -187,6 +190,6 @@ def load_ledger(path,sheet,account_name='가수금'):
         identity=hashlib.sha256(f'{fingerprint}|{sheet}|{index}'.encode()).hexdigest()[:24]
         warnings=() if (debit>0 and credit==0) or (credit>0 and debit==0) else ('음수·양변·0원 거래: 자동매칭 제외',)
         transactions.append(Transaction(identity,index,sheet,text(get('전표정보')),day,text(get('부서명')),text(get('거래선')),debit,credit,text(get('적요')),text(get('예적금명')),text(get('회계단위')),tuple(raw_rows[index-1]),warnings,account_name))
-    if not transactions:raise ValueError('검증할 거래가 없습니다.')
+    if not transactions and account_name!='미수금':raise ValueError('검증할 거래가 없습니다.')
     transactions.sort(key=lambda t:(t.day,t.voucher,t.row))
     return {'path':str(path),'hash':fingerprint,'sheet':sheet,'headers':rows[header], 'raw_rows':raw_rows,'rows':transactions,'excluded':excluded,'version':VERSION,'account_name':account_name,'account_filter':f'{account_key}={account_name}' if account_key else '계정 구분 열 없음: 선택 시트 전체','source_count':len(rows)-header-1}

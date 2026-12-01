@@ -38,7 +38,7 @@ def action(settings,ledger,rows,kind,approver,reason,allocations=None,blocked=()
     if not rows or not set(rows)<=set(byid):raise ValueError('원본 거래를 선택하세요.')
     stamp=datetime.now(timezone.utc).isoformat()
     record={'id':hashlib.sha256((stamp+'|'.join(sorted(rows))).encode()).hexdigest()[:16],
-            'action':kind,'file_hash':ledger['hash'],'rows':sorted(rows),'approver':approver.strip(),'reason':reason.strip(),
+            'action':kind,'file_hash':ledger['hash'],'sheet':ledger.get('sheet'),'rows':sorted(rows),'approver':approver.strip(),'reason':reason.strip(),
             'timestamp':stamp,'allocations':allocations or {},'blocked':list(blocked),'version':VERSION,
             'evidence':[{k:getattr(byid[i],k) for k in ('row_id','voucher','department','counterparty','debit','credit','description')} | {'day':byid[i].day.isoformat()} for i in sorted(rows)]}
     settings.setdefault('actions',[]).append(record)
