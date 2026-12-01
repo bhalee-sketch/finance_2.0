@@ -97,9 +97,12 @@ class SuspenseMatchingTests(unittest.TestCase):
                 window=next(w for w in root.children.values() if isinstance(w,q.Toplevel))
                 buttons={b.text():b for b in window._q.findChildren(q.W.QPushButton)}
                 self.assertNotIn('중단',buttons)
-                residual=next(widget for widget in q._registry.values()
-                              if hasattr(widget,'_columns') and '거래처코드' in widget._columns
-                              and window._q.isAncestorOf(widget._q))
+                def descendants(parent):
+                    for child in parent.winfo_children():
+                        yield child
+                        yield from descendants(child)
+                residual=next(widget for widget in descendants(window)
+                              if '거래처코드' in getattr(widget,'_columns',()))
                 self.assertNotIn('거래처코드',residual['displaycolumns'])
                 for text in ['매칭내역 보기','현재화면 엑셀열기']:
                     self.assertIs(buttons[text].parent(),buttons['검색 초기화'].parent())
