@@ -214,9 +214,9 @@ def main():
     def rental_view():
         from rental_ui import open_rentals
         open_rentals(root,desktop,center_window,open_result_file)
-    def suspense_view():
+    def suspense_view(account_name="가수금"):
         from suspense_ui import open_suspense
-        open_suspense(root,desktop,center_window,open_result_file)
+        open_suspense(root,desktop,center_window,open_result_file,account_name)
 
     def deposit_view():
         from deposit_ui import open_deposit
@@ -295,6 +295,7 @@ def main():
             ('정기예금 해지계획표',deposit_view),
             ('자금이체 문구 생성',transfer_view),
             ('가수금 정산검증',suspense_view),
+            ('미수금 정산검증',lambda:suspense_view('미수금')),
         ]),
         ('4. 재원·계좌 검증',[
             ('지출계좌별 재원코드',lambda:macro_view('expense')),

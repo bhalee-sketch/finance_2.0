@@ -17,9 +17,9 @@ def compatible(c,d,aliases):
     if not (same or short or alias) or relation(c,d,aliases)[0]<0:return False
     def generic(t):
         value=party(t.narrative).replace(t.name,'')
-        for word in ('가수금','입금','정산','납부'):value=value.replace(word,'')
+        for word in (t.account_name,'입금','정산','납부'):value=value.replace(word,'')
         return not value
-    transfer=('가수금부서변경' in compact(d.description) and c.department in d.description and generic(c))
+    transfer=(d.account_name+'부서변경' in compact(d.description) and c.department in d.description and generic(c))
     return bool((c.narrative and c.narrative==d.narrative) or (generic(c) and generic(d)) or transfer)
 
 
@@ -45,7 +45,7 @@ def apply_fifo(rows,groups,aliases=(),blocked_pairs=(),cancel=lambda:False,exclu
         if not eligible:continue
         c=eligible[0];used.add(c.row_id)
         identity='FIFO'+hashlib.sha256((c.row_id+'|'+d.row_id).encode()).hexdigest()[:16]
-        proposals.append(Candidate(identity,(c.row_id,),(d.row_id,),'선입선출 1:1',100,('동일 부서·거래선·목적·동일금액: 이전 대변부터 차변 회계일자순 정산',),'조건부매칭'))
+        proposals.append(Candidate(identity,(c.row_id,),(d.row_id,),'선입선출 1:1',100,('동일 부서·거래선·목적·동일금액: 발생일이 빠른 거래부터 정산일순 배분',),'조건부매칭'))
     # Old and proposed edges form independent components. Reject a rearrangement
     # that would discard settlement amounts through competing purpose constraints.
     parent={}
@@ -72,5 +72,5 @@ def apply_fifo(rows,groups,aliases=(),blocked_pairs=(),cancel=lambda:False,exclu
         chosen=[existing.get((g.credits,g.debits),g) for g in proposed]
         output.extend(kept+chosen)
         if {g.ids for g in prior}!={g.ids for g in kept+chosen}:
-            changes.append(('선입선출 재배정',','.join(sorted(covered)),'동일 반복 거래의 대변을 입금일순으로 배분'))
+            changes.append(('선입선출 재배정',','.join(sorted(covered)),'동일 반복 거래를 발생일순으로 배분'))
     return output,changes

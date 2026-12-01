@@ -52,7 +52,7 @@ def relation(a,b,aliases=()):
     church=any('헌금' in t.description for t in (a,b))
     if church and a.account and b.account and compact(a.account)!=compact(b.account):return -1000,('헌금 계좌 다름',)
     if church and (('한국어' in a.description and '영어' in b.description) or ('영어' in a.description and '한국어' in b.description)):return -1000,('헌금 언어 다름',)
-    if a.day>b.day:return -1000,('대변이 차변보다 늦음',)
+    if a.day>b.day:return -1000,('발생일이 정산일보다 늦음',)
     if a.name and a.name==b.name:score+=45;reasons.append('R01/R02 거래선 일치')
     elif any({party(rule.get('source','')),party(rule.get('target',''))}=={a.name,b.name} and scope_applies(rule,a,b) for rule in aliases):
         score+=40;reasons.append('R06 승인된 범위별 별칭')
@@ -64,7 +64,7 @@ def relation(a,b,aliases=()):
         score+=35;reasons.append('R05 거래 목적 일치')
     else:
         words_a=set(a.description.split());words_b=set(b.description.split())
-        shared={compact(v) for v in words_a&words_b if len(compact(v))>=3 and not any(x in v for x in ('정산','가수금','입금','반환'))}
+        shared={compact(v) for v in words_a&words_b if len(compact(v))>=3 and not any(x in v for x in ('정산',a.account_name,'입금','반환'))}
         if shared:score+=15;reasons.append('사업·대상 단서: '+','.join(sorted(shared)))
     if a.department and a.department==b.department:score+=8;reasons.append('부서 일치')
     if a.account and a.account==b.account:score+=8;reasons.append('계좌 일치')
@@ -130,19 +130,19 @@ def generate(rows, aliases=(), progress=lambda *_:None, cancel=lambda:False, bud
                 if balance<0:return
             score=55 if kind.startswith('N:1') else 45
             force_review=True
-            reasons.append('동일 부서·입금계좌·일자 범위 합계 / 개별 거래선 상이 허용')
-            reasons.append(f'입금 {len(cs)}건, {min(t.day for t in cs)}~{max(t.day for t in cs)} / 수납명세·사업 귀속 확인 필요')
+            reasons.append('동일 부서·계좌·일자 범위 합계 / 개별 거래선 상이 허용')
+            reasons.append(f'발생 {len(cs)}건, {min(t.day for t in cs)}~{max(t.day for t in cs)} / 수납명세·사업 귀속 확인 필요')
         if department_pair:
             if len(cs)==len(ds)==1 and not same_or_next_month(cs[0],ds[0]):return
             if len(cs)!=1 or len(ds)!=1 or not cs[0].department or cs[0].department!=ds[0].department:return
             score=35+max(0,6-(ds[0].day-cs[0].day).days//15)
             reasons.append('M04 사용자 기준: 부서명·금액 일치 / 거래선 상이 허용')
             if ds[0].months and not cs[0].months and cs[0].day.month in ds[0].months:
-                score+=15;reasons.append('대상 월과 입금 월 일치 (보조 근거)')
+                score+=15;reasons.append('대상 월과 발생 월 일치 (보조 근거)')
             force_review=True
         voucher_bundle=len(ds)>1 and bool(ds[0].voucher) and len({t.voucher for t in ds})==1
-        if church_period:reasons.append('M10 기간·입금계좌별 전체 수납 합계')
-        if voucher_bundle:score+=24;reasons.append('M06/M14 동일 전표 차변 묶음')
+        if church_period:reasons.append('M10 기간·계좌별 발생 합계')
+        if voucher_bundle:score+=24;reasons.append('M06/M14 동일 전표 정산 거래 묶음')
         monthly=any('대상 월 일치' in reason for reason in reasons)
         if monthly and (len(cs)>1 or len(ds)>1):score+=15;reasons.append('M14 월별 합산·분할 후보')
         if any(t.refund for t in cs+ds):force_review=True;reasons.append('M09/M11 반환금 거래 귀속 확인 필요')
@@ -536,7 +536,7 @@ def residual_explicit_period(rows,cancel=lambda:False):
                     if balance<0:continue
                     ids=sorted(t.row_id for t in cs+ds)
                     ident='E'+hashlib.sha256('|'.join(ids).encode()).hexdigest()[:16]
-                    out.append(Candidate(ident,tuple(c.row_id for c in cs),tuple(t.row_id for t in ds),'잔여 명시기간 N:N' if len(ds)>1 else '잔여 명시기간 N:1',110,('동일 부서·회계·입금계좌의 명시기간 전체 입금 합계','기간 내 반환 포함·반환 귀속 확인 필요' if extra else '명시기간 정산 합계','일자별 누적 수납잔액 검산'),'조건부매칭'))
+                    out.append(Candidate(ident,tuple(c.row_id for c in cs),tuple(t.row_id for t in ds),'잔여 명시기간 N:N' if len(ds)>1 else '잔여 명시기간 N:1',110,('동일 부서·회계·계좌의 명시기간 발생 합계','기간 내 반환 포함·반환 귀속 확인 필요' if extra else '명시기간 정산 합계','일자별 누적 잔액 검산'),'조건부매칭'))
     return out,limited
 
 
@@ -546,6 +546,11 @@ def run(ledger,settings=None,progress=lambda *_:None,cancel=lambda:False):
     settings=ensure_builtin_rules(deepcopy(settings or {}))
     department_map={rule['source']:rule['target'] for rule in settings.get('aliases',[]) if rule.get('kind')=='department' and rule.get('approved')}
     rows=[replace(t,department=department_map[t.department]) if t.department in department_map else t for t in ledger['rows']]
+    # The matcher uses credit as the opening leg. Only its working rows use
+    # that convention. All public results use the original ledger columns.
+    receivable=ledger.get('account_name')=='미수금'
+    if receivable:
+        rows=[replace(t,debit=t.credit,credit=t.debit) for t in rows]
     byid={t.row_id:t for t in rows}
     progress('A/B 정규화·의미 분석',len(rows),len(rows))
     candidates,incomplete=generate(rows,settings.get('aliases',[]),progress,cancel)
@@ -669,7 +674,14 @@ def run(ledger,settings=None,progress=lambda *_:None,cancel=lambda:False):
     selected_ids={g.id for g in groups}
     suggestions=[Candidate(c.id,c.credits,c.debits,c.kind,c.score,c.reasons+(('탐색 미완료',) if c.ids&incomplete else ()), '검토후보',c.allocations) for c in candidates+partial if c.id not in selected_ids and c.id not in blocked]
     groups.sort(key=lambda c:(min(byid[i].day for i in c.credits),c.id))
-    checks=validate(rows,groups)
+    if receivable:
+        def original_sides(group):
+            return replace(group,credits=group.debits,debits=group.credits)
+        groups=[original_sides(g) for g in groups]
+        candidates=[original_sides(g) for g in candidates]
+        partial=[original_sides(g) for g in partial]
+        suggestions=[original_sides(g) for g in suggestions]
+    checks=validate(ledger['rows'],groups)
     previous=settings.get('previous',{}).get(ledger['hash'],[])
     old={tuple(sorted(ids)) for ids in previous};new={tuple(sorted(c.ids)) for c in groups}
     for ids in sorted(old-new):history.append(('해제',','.join(ids),'연관 후보 전체 재최적화 / 승인·해제 반영'))

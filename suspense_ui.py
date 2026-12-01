@@ -49,13 +49,15 @@ def visible_matching_rows(result,tab,passes):
             for i in ordered_group(g,byid)]
 
 
-def open_suspense(parent,desktop,center,open_file):
-    window=tk.Toplevel(parent);window.title('가수금 정산검증');dark_titlebar(window);center(window,1250,820)
+def open_suspense(parent,desktop,center,open_file,account_name='가수금'):
+    receivable=account_name=='미수금'
+    net_title='순잔액(차변−대변)' if receivable else '순잔액(대변−차변)'
+    window=tk.Toplevel(parent);window.title(f'{account_name} 정산검증');dark_titlebar(window);center(window,1250,820)
     body=ttk.Frame(window,padding=14);body.pack(fill='both',expand=True)
-    settings_path=desktop()/'settings'/'suspense'/'approvals.json'
+    settings_path=desktop()/'settings'/('receivable' if receivable else 'suspense')/'approvals.json'
     try:settings=load_settings(settings_path)
     except (ValueError,OSError) as exc:messagebox.showerror('승인 설정 확인',str(exc),parent=window);window.destroy();return
-    path=tk.StringVar();sheet=tk.StringVar();status=tk.StringVar(value='가수금 원장을 선택하고 정산검증 실행을 누르세요. 원본 파일은 변경하지 않습니다.')
+    path=tk.StringVar();sheet=tk.StringVar();status=tk.StringVar(value=f'{account_name} 원장을 선택하고 정산검증 실행을 누르세요. 원본 파일은 변경하지 않습니다.')
     window._work_status=status
     overview=tk.StringVar(value='원본 · 자동 · 조건부 · 미매칭 · 그룹 · 잔액을 검증 후 표시합니다.')
     controls=[];result=None;busy=False;messages=queue.Queue();cancel=threading.Event();shown=[];baseline=None;checked=set();draw_job=None;draw_generation=0
@@ -71,13 +73,13 @@ def open_suspense(parent,desktop,center,open_file):
     def choose_file(value=None):
         nonlocal result,baseline
         if busy:return
-        value=value or filedialog.askopenfilename(parent=window,title='가수금 원장',filetypes=[('Excel 원장','*.xls *.xlsx')])
+        value=value or filedialog.askopenfilename(parent=window,title=f'{account_name} 원장',filetypes=[('Excel 원장','*.xls *.xlsx')])
         if not value:return
         def done(names):
             nonlocal result,baseline
             if cancel.is_set():status.set('파일 선택을 취소했습니다.');return
             if not names:raise ValueError('선택한 원장에 시트가 없습니다.')
-            path.set(value);sheetbox.configure(values=names);sheet.set(names[0])
+            path.set(value);sheetbox.configure(values=names);sheet.set(account_name if account_name in names else names[0])
             result=None;baseline=None;overview.set('선택한 원장의 정산검증을 실행하세요.');refresh()
             status.set('시트를 확인한 뒤 정산검증 실행을 누르세요.')
         status.set('원장의 시트 목록을 읽고 있습니다…')
@@ -117,7 +119,7 @@ def open_suspense(parent,desktop,center,open_file):
         custom={'미매칭 잔여':('번호','선택','회계단위','부서코드','회계일자','거래처코드','거래처명','적요','금액','정산금액','잔액','예적금정보'),
                 '검토 후보':('후보번호','유형','판정','점수','대변합계','차변합계','원본행','근거'),
                 '매칭 그룹검산':('매칭번호','판정','유형','배분 차변','배분 대변','차이','점수','근거'),
-                '부서별 현황':('부서','잔여 건수','순잔액(대변−차변)'),
+                '부서별 현황':('부서','잔여 건수',net_title),
                 '정산 재배정 이력':('동작','원본행/ID','승인자·근거','시각'),
                 '단계별 매칭 실적':('항목','건수·결과'),
                 '거래처 규칙':('원본 거래처','대응 거래처','적용 부서'),
@@ -137,7 +139,7 @@ def open_suspense(parent,desktop,center,open_file):
             for col,width in zip(custom[name],(80,80,50,150,90,85,75,450)):
                 trees[name].column(col,width=width,minwidth=50,stretch=(col=='목적·근거'))
         if name=='부서별 현황':
-            for col in ('잔여 건수','순잔액(대변−차변)'):trees[name].column(col,anchor='e')
+            for col in ('잔여 건수',net_title):trees[name].column(col,anchor='e')
         if name=='미매칭 잔여':
             trees[name].configure(displaycolumns=RESIDUAL_COLUMNS)
             for col in custom[name]:
@@ -212,9 +214,11 @@ def open_suspense(parent,desktop,center,open_file):
             for t in sorted(result['ledger']['rows'],key=lambda t:(t.day,t.row)):
                 d,c=v['residual'][t.row_id]
                 if not (d or c) or not passes(t):continue
-                amount=t.credit
-                settled=v['allocations'].get(t.row_id,0) if t.side=='C' else d
-                out.append({'ids':{t.row_id},'group':owner.get(t.row_id),'values':(len(out)+1,'☑' if t.row_id in checked else '☐',t.unit,raw(t,'부서코드') or t.department,t.day.isoformat(),raw(t,'거래처코드'),t.counterparty,t.description,f'{amount:,}',f'{settled:,}',f'{c-d:,}',t.account)})
+                amount=t.debit if receivable else t.credit
+                opening_residual,settlement_residual=(d,c) if receivable else (c,d)
+                opening_side='D' if receivable else 'C'
+                settled=v['allocations'].get(t.row_id,0) if t.side==opening_side else settlement_residual
+                out.append({'ids':{t.row_id},'group':owner.get(t.row_id),'values':(len(out)+1,'☑' if t.row_id in checked else '☐',t.unit,raw(t,'부서코드') or t.department,t.day.isoformat(),raw(t,'거래처코드'),t.counterparty,t.description,f'{amount:,}',f'{settled:,}',f'{opening_residual-settlement_residual:,}',t.account)})
             return out
         if tab in ('원본 전체','미매칭 잔여'):
             return [row(t,owner.get(t.row_id)) for t in result['ledger']['rows'] if passes(t) and (tab=='원본 전체' or t.row_id not in owner or any(v['residual'][t.row_id]))]
@@ -227,7 +231,7 @@ def open_suspense(parent,desktop,center,open_file):
                 alloc=dict(g.allocations) if g.allocations else {i:byid[i].value for i in g.ids};d=sum(alloc[i] for i in g.debits);c=sum(alloc[i] for i in g.credits)
                 out.append({'ids':set(g.ids),'group':g,'values':(g.id,g.state,g.kind,d,c,d-c,g.score,' / '.join(g.reasons))})
             return out
-        if tab=='부서별 현황':items=[(dept,f'{count:,}',f'{credit-debit:,}') for dept,total,debit,credit,count,net in department_rows(result) if count>0]
+        if tab=='부서별 현황':items=[(dept,f'{count:,}',f'{net if receivable else -net:,}') for dept,total,debit,credit,count,net in department_rows(result) if count>0]
         elif tab=='정산 재배정 이력':items=[(kind,ids,reason,'') for kind,ids,reason in result['history']]+[('사용자 '+a['action'],a['id'],a['approver']+' / '+a['reason'],a['timestamp']) for a in settings.get('actions',[]) if a.get('file_hash')==result['ledger']['hash']]
         elif tab=='단계별 매칭 실적':items=[(stage,count) for stage,count in result['stages']]+[(name,'통과' if ok else '실패') for name,ok in v['checks']]
         else:items=[('부서 동일 취급' if a.get('kind')=='department' else '거래선 별칭',a['id'],'승인' if a.get('approved') else '해제',a['source']+' → '+a['target'],(a['start']+'~'+a['end']) if a.get('start') or a.get('end') else '제한 없음',a['department'],a['approver'],a['purpose']+' / '+a['reason']) for a in settings.get('aliases',[]) if a.get('kind','counterparty')!='counterparty' and not a.get('deleted')]
@@ -347,7 +351,7 @@ def open_suspense(parent,desktop,center,open_file):
         if not path.get() or not sheet.get():messagebox.showinfo('원장 선택','원장 파일과 시트를 선택하세요.',parent=window);return
         snapshot=deepcopy(updated if updated is not None else settings);filename=path.get();sheetname=sheet.get()
         ledger=result['ledger'] if reuse and result else None
-        def work():return run(ledger or load_ledger(filename,sheetname),snapshot,progress,cancel.is_set)
+        def work():return run(ledger or load_ledger(filename,sheetname,account_name),snapshot,progress,cancel.is_set)
         def done(value):
             nonlocal result,settings,baseline
             result=value;baseline=None
@@ -419,7 +423,7 @@ def open_suspense(parent,desktop,center,open_file):
             messagebox.showerror('매칭 저장',str(exc),parent=window);return False
         result=new_result;settings=updated;baseline=None;checked.clear()
         metrics=dict(summary(result))
-        overview.set(f"원본 {metrics['원본 거래 건수']:,}건 · 사용자 승인 {metrics['사용자 승인 행 수']:,}행 · 잔여 {metrics['잔여 금액이 있는 행 수']:,}건 · 검산 {metrics['검산']} · 순잔액(대변−차변) {-result['validation']['net']:,}원")
+        overview.set(f"원본 {metrics['원본 거래 건수']:,}건 · 사용자 승인 {metrics['사용자 승인 행 수']:,}행 · 잔여 {metrics['잔여 금액이 있는 행 수']:,}건 · 검산 {metrics['검산']} · {net_title} {result['validation']['net'] if receivable else -result['validation']['net']:,}원")
         refresh();status.set('선택 거래 매칭을 저장했습니다. 매칭내역에서 연결 내역을 확인할 수 있습니다. 다른 자동 연결은 재검증하지 않았습니다.')
         return True
     def manual_match():
@@ -451,7 +455,7 @@ def open_suspense(parent,desktop,center,open_file):
             headers=[getattr(tree,'_column_titles',{}).get(c,tree.heading(c,'text')) for c in display]
             # records() includes the entire filtered view, including rows still loading.
             data=[[item['values'][i] for i in indexes] for item in records()]
-            output=result_path('가수금_'+title)
+            output=result_path(account_name+'_'+title)
         except (ValueError,OSError) as exc:
             messagebox.showerror('현재화면 엑셀열기',str(exc),parent=window);return
         def done(p):

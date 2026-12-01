@@ -82,6 +82,7 @@ class Transaction:
     unit: str = ''
     raw: tuple = ()
     warnings: tuple = ()
+    account_name: str = '가수금'
     name: str = field(init=False)
     narrative: str = field(init=False)
     months: tuple = field(init=False)
@@ -146,7 +147,7 @@ def read_sheet(path,sheet,preserve_formulas=False):
     finally:book.close()
 
 
-def load_ledger(path,sheet):
+def load_ledger(path,sheet,account_name='가수금'):
     path=Path(path)
     if path.suffix.lower() not in ('.xls','.xlsx'):raise ValueError('XLS 또는 XLSX 원장을 선택하세요.')
     fingerprint=hashlib.sha256(path.read_bytes()).hexdigest()
@@ -171,8 +172,8 @@ def load_ledger(path,sheet):
         def get(key):
             col=mapping.get(key);return row[col] if col is not None and col<len(row) else None
         if not any(text(v) for v in row):continue
-        if account_key and compact(get(account_key))!='가수금':
-            excluded.append((index,f'가수금 외 {account_key}: '+text(get(account_key))));continue
+        if account_key and compact(get(account_key))!=account_name:
+            excluded.append((index,f'{account_name} 외 {account_key}: '+text(get(account_key))));continue
         label=compact(get('전표정보')) or compact(get('적요'))
         if label in ('합계','총계','소계','월계','누계','전기이월','전월이월','이월') and not get('회계일자'):
             excluded.append((index,'합계·이월 표시행'));continue
@@ -185,7 +186,7 @@ def load_ledger(path,sheet):
         except ValueError as exc:raise ValueError(f'{sheet} {index}행: {exc}') from exc
         identity=hashlib.sha256(f'{fingerprint}|{sheet}|{index}'.encode()).hexdigest()[:24]
         warnings=() if (debit>0 and credit==0) or (credit>0 and debit==0) else ('음수·양변·0원 거래: 자동매칭 제외',)
-        transactions.append(Transaction(identity,index,sheet,text(get('전표정보')),day,text(get('부서명')),text(get('거래선')),debit,credit,text(get('적요')),text(get('예적금명')),text(get('회계단위')),tuple(raw_rows[index-1]),warnings))
+        transactions.append(Transaction(identity,index,sheet,text(get('전표정보')),day,text(get('부서명')),text(get('거래선')),debit,credit,text(get('적요')),text(get('예적금명')),text(get('회계단위')),tuple(raw_rows[index-1]),warnings,account_name))
     if not transactions:raise ValueError('검증할 거래가 없습니다.')
     transactions.sort(key=lambda t:(t.day,t.voucher,t.row))
-    return {'path':str(path),'hash':fingerprint,'sheet':sheet,'headers':rows[header], 'raw_rows':raw_rows,'rows':transactions,'excluded':excluded,'version':VERSION,'account_filter':f'{account_key}=가수금' if account_key else '계정 구분 열 없음: 선택 시트 전체','source_count':len(rows)-header-1}
+    return {'path':str(path),'hash':fingerprint,'sheet':sheet,'headers':rows[header], 'raw_rows':raw_rows,'rows':transactions,'excluded':excluded,'version':VERSION,'account_name':account_name,'account_filter':f'{account_key}={account_name}' if account_key else '계정 구분 열 없음: 선택 시트 전체','source_count':len(rows)-header-1}

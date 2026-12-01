@@ -10,6 +10,8 @@ EXTRA=('대차차액','매칭번호','판정','매칭유형','매칭근거','원
 
 def ordered_group(group,byid):
     key=lambda i:(byid[i].day,byid[i].voucher,byid[i].row,i)
+    if byid[group.debits[0]].account_name=='미수금':
+        return sorted(group.debits,key=key)+sorted(group.credits,key=key)
     return sorted(group.credits,key=key)+sorted(group.debits,key=key)
 
 
@@ -226,7 +228,7 @@ def export_visible_view(path,title,headers,rows):
     from openpyxl.utils import get_column_letter
     book=Workbook();ws=book.active;ws.title=re.sub(r'[\\/*?:\[\]]','_',title)[:31] or '현재화면'
     ws.append(list(headers))
-    numeric={'번호','원본행','금액','정산금액','잔액','차변','대변','배분','차변 잔여','대변 잔여','잔여 건수','순잔액(대변−차변)'}
+    numeric={'번호','원본행','금액','정산금액','잔액','차변','대변','배분','차변 잔여','대변 잔여','잔여 건수','순잔액(대변−차변)','순잔액(차변−대변)'}
     for values in rows:
         converted=[]
         for header,value in zip(headers,values):

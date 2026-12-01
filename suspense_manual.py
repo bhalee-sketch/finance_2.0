@@ -13,9 +13,12 @@ def prepare_match(result,settings,amounts,approver,reason,allow_partial=False):
         if value>sum(result['validation']['residual'][identity]):raise ValueError('배분액이 미매칭 잔여액을 초과합니다.')
     debit=sum(v for i,v in amounts.items() if byid[i].side=='D')
     credit=sum(v for i,v in amounts.items() if byid[i].side=='C')
-    if allow_partial and 0<debit<credit:
-        remaining=debit;allocated={i:v for i,v in amounts.items() if byid[i].side=='D'}
-        for identity in sorted((i for i in amounts if byid[i].side=='C'),key=lambda i:(byid[i].day,byid[i].row,i)):
+    receivable=result['ledger'].get('account_name')=='미수금'
+    opening,settlement=(debit,credit) if receivable else (credit,debit)
+    opening_side='D' if receivable else 'C'
+    if allow_partial and 0<settlement<opening:
+        remaining=settlement;allocated={i:v for i,v in amounts.items() if byid[i].side!=opening_side}
+        for identity in sorted((i for i in amounts if byid[i].side==opening_side),key=lambda i:(byid[i].day,byid[i].row,i)):
             value=min(amounts[identity],remaining)
             if value:allocated[identity]=value
             remaining-=value
@@ -94,12 +97,14 @@ def open_match(parent,result,settings,center,on_save,preselected=()):
     toolbar=ttk.Frame(outer);toolbar.pack(fill='x',pady=(0,8))
     ttk.Label(toolbar,text='매칭하기',style='Section.TLabel').pack(side='left')
     byid={t.row_id:t for t in result['ledger']['rows']};selected=set(preselected);amounts={};trees={}
+    receivable=result['ledger'].get('account_name')=='미수금'
     totals=tk.StringVar()
     def update():
         debit=sum(amounts[i] for i in selected if byid[i].side=='D')
         credit=sum(amounts[i] for i in selected if byid[i].side=='C')
-        totals.set(f'선택 차변 잔액 {debit:,}원  |  선택 대변 잔액 {credit:,}원  |  매칭 후 잔액 {credit-debit:,}원')
-        save_button.configure(state='normal' if 0<debit<=credit else 'disabled')
+        opening,settlement=(debit,credit) if receivable else (credit,debit)
+        totals.set(f'선택 차변 잔액 {debit:,}원  |  선택 대변 잔액 {credit:,}원  |  매칭 후 잔액 {opening-settlement:,}원')
+        save_button.configure(state='normal' if 0<settlement<=opening else 'disabled')
     def save():
         nonlocal result,settings
         try:updated=prepare_match(result,settings,{i:amounts[i] for i in selected},'사용자 직접 매칭','선택한 잔액으로 매칭',allow_partial=True)
@@ -114,7 +119,8 @@ def open_match(parent,result,settings,center,on_save,preselected=()):
     ttk.Button(toolbar,text='취소',command=dialog.destroy).pack(side='right',padx=8)
     ttk.Label(outer,textvariable=totals).pack(fill='x',pady=(0,6))
     panels=ttk.Panedwindow(outer,orient='horizontal');panels.pack(fill='both',expand=True)
-    for side,title in [('D','차변 · 정산 내역'),('C','대변 · 입금 내역')]:
+    panels_by_side=[('D','차변 · 발생 내역'),('C','대변 · 회수 내역')] if receivable else [('D','차변 · 정산 내역'),('C','대변 · 입금 내역')]
+    for side,title in panels_by_side:
         frame=ttk.Frame(panels);panels.add(frame,weight=1);ttk.Label(frame,text=title).pack(anchor='w',pady=(0,5))
         tree=table(frame,('선택','회계일자','부서','거래선','잔액'),horizontal_scroll=False);trees[side]=tree
         tree._q.setSortingEnabled(False);tree.proxy.sort(-1)
