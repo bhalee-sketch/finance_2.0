@@ -175,8 +175,11 @@ class FixedUpdateTests(unittest.TestCase):
                 combo['연도'].setEditText('2026');combo['월'].setCurrentText('12')
                 for name in ('출금할 정기예금 계좌','원금 이체 계좌'):
                     combo[name].setEditText(combo[name].itemText(0))
+                scheduled_date='2026-12-14'
                 for edit in window._q.findChildren(q.W.QLineEdit):
-                    if edit.accessibleName() in ('세전이자','법인세','지방소득세'):
+                    if edit.accessibleName()=='처리예정일 (YYYY-MM-DD)':
+                        edit.setText(scheduled_date)
+                    elif edit.accessibleName() in ('세전이자','법인세','지방소득세'):
                         edit.setText('1000' if edit.accessibleName()=='세전이자' else '0')
                         self.assertEqual(edit.text(),'1,000' if edit.accessibleName()=='세전이자' else '0')
                 buttons['목록에 추가  →'].click()
@@ -190,7 +193,7 @@ class FixedUpdateTests(unittest.TestCase):
                 self.assertEqual(values[0],combo['출금할 정기예금 계좌'].itemText(0).split(' · ',2)[2])
                 self.assertEqual(values[3],'1,000')
                 self.assertEqual(values[4:6],[combo['원금 이체 계좌'].itemText(0).split(' · ',1)[0]]*2)
-                self.assertEqual(values[6],'2026-12-01')
+                self.assertEqual(values[6],scheduled_date)
                 table.selection_set('1')
                 check=next(w for w in window._q.findChildren(q.W.QCheckBox) if w.text()=='이자 별도 이체')
                 check.setChecked(True)
