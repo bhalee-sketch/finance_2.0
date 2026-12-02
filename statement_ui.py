@@ -355,15 +355,16 @@ def open_statement_verify(parent,desktop,center,open_file,appendix=False):
         year_box.pack(side='left');jobs.controls.append(year_box)
         def connect_year(event=None):
             nonlocal last_result,last_target
-            from statement_database import discover_statements
-            from appendix_view import SOURCES
+            from statement_database import viewer_statements
+            from appendix_store import SOURCES,appendix_sources
             if jobs.busy:return
             tree.delete(*tree.get_children());last_result=None;last_target=None
             excel.configure(state='disabled')
             for var in paths:var.set('')
             try:
-                years=discover_statements()
-                attached={name:discover_statements(database) for name,database in SOURCES.items()}
+                settings=desktop()/'settings'
+                years=viewer_statements(settings)
+                attached={kind:appendix_sources(kind,settings) for kind in SOURCES}
                 years={year:source for year,source in years.items() if any(year in items for items in attached.values())}
                 year_box.configure(values=list(years))
                 if selected_year.get() not in years:selected_year.set(next(iter(years),''))

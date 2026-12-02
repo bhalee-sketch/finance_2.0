@@ -23,7 +23,7 @@ def encode(value):
     return json.dumps(value, ensure_ascii=False, allow_nan=False)
 
 
-def import_workbook(source, database, year, *, validate=None, allow_replace=False):
+def import_workbook(source, database, year, *, validate=None, allow_replace=False, retain_original=False):
     source, database = Path(source), Path(database)
     raw = source.read_bytes()
     digest = hashlib.sha256(raw).hexdigest()
@@ -53,6 +53,10 @@ def import_workbook(source, database, year, *, validate=None, allow_replace=Fals
         ''')
         with connection:
             connection.execute("BEGIN IMMEDIATE")
+            if retain_original:
+                connection.execute(
+                    'CREATE TABLE IF NOT EXISTS original_files (workbook_id INTEGER PRIMARY KEY '
+                    'REFERENCES workbooks(id) ON DELETE CASCADE, content BLOB NOT NULL)')
             existing = connection.execute(
                 'SELECT id, sha256 FROM workbooks WHERE fiscal_year=?', (year,)
             ).fetchone()
@@ -84,6 +88,9 @@ def import_workbook(source, database, year, *, validate=None, allow_replace=Fals
                          cell.data_type, cell.number_format)
                         for row in sheet for cell in row if cell.value is not None
                     ))
+
+            if retain_original:
+                connection.execute('INSERT OR IGNORE INTO original_files VALUES(?,?)', (workbook_id, raw))
 
             # Compare every coordinate, including blanks, and every numeric column total.
             report = []

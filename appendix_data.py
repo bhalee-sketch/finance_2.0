@@ -1,7 +1,7 @@
 """Read appendix records directly from SQLite, without an Excel workbook object."""
 import json
 import re
-from openpyxl.utils.cell import range_boundaries
+from openpyxl.utils.cell import get_column_letter,range_boundaries
 from statement_database import connect,decode
 
 
@@ -14,7 +14,12 @@ def load_sheet(database,name,year='2025'):
         merged=[range_boundaries(bounds) for bounds in json.loads(sheet[1])]
     populated={row for (row,column),value in cells.items() if value is not None and str(value).strip()}
     header_start=next((row for row in sorted(populated) if sum(r==row and v is not None and str(v).strip()!='' for (r,c),v in cells.items())>=2),None)
-    if header_start is None:raise ValueError('표의 열 제목을 찾지 못했습니다: '+name)
+    if header_start is None:
+        # Cover sheets and single-column notes have no multi-column heading.
+        columns=sorted({c for (r,c),v in cells.items() if v is not None and str(v).strip()})
+        return {'name':name,'headers':[get_column_letter(c) for c in columns],
+                'records':[{'source_row':r,'values':[cells.get((r,c)) for c in columns]} for r in sorted(populated)],
+                'source_columns':columns,'header_start':None,'header_end':None,'totals':{},'spans':[]}
     header_end=max([header_start]+[r2 for c1,r1,c2,r2 in merged if r1<=header_start<=r2 and r2<=header_start+5])
     source_columns=sorted({c for (r,c),v in cells.items() if r>=header_start and v is not None and str(v).strip()})
     expanded=dict(cells)
