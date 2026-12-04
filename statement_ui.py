@@ -337,6 +337,7 @@ def open_statement_view(parent,desktop,center,open_file):
 
 def open_statement_verify(parent,desktop,center,open_file,appendix=False):
     from statement_compare import STATEMENT_CONFIG,build_combined_statement_verify_workbook
+    from statement_database import viewer_statements
     from statement_appendix import run_statement_appendix_verification
     title='재무제표/부속명세서 검증' if appendix else '합산재무제표 검증'
     window=tk.Toplevel(parent);window.title(title);dark_titlebar(window)
@@ -347,15 +348,14 @@ def open_statement_verify(parent,desktop,center,open_file,appendix=False):
     ttk.Label(footer,textvariable=status,wraplength=1000,style='Muted.TLabel').pack(anchor='w')
     ttk.Label(frame,text=title,style='Section.TLabel').pack(anchor='w',pady=(0,12))
     paths=[];last_result=None;last_target=None
+    selected_year=tk.StringVar()
     if appendix:
         year_bar=ttk.Frame(frame);year_bar.pack(fill='x',pady=(0,8))
         ttk.Label(year_bar,text='회계연도').pack(side='left',padx=(0,8))
-        selected_year=tk.StringVar()
         year_box=ttk.Combobox(year_bar,textvariable=selected_year,state='readonly',width=10)
         year_box.pack(side='left');jobs.controls.append(year_box)
         def connect_year(event=None):
             nonlocal last_result,last_target
-            from statement_database import viewer_statements
             from appendix_store import SOURCES,appendix_sources
             if jobs.busy:return
             tree.delete(*tree.get_children());last_result=None;last_target=None
@@ -377,7 +377,7 @@ def open_statement_verify(parent,desktop,center,open_file,appendix=False):
         year_box.bind('<<ComboboxSelected>>',connect_year)
         refresh=ttk.Button(year_bar,text='연도 새로고침',command=connect_year);refresh.pack(side='left',padx=8);jobs.controls.append(refresh)
         window.after(100,connect_year)
-    labels=['재무제표','재무상태표 부속명세서 (선택)','운영계산서 부속명세서 (선택)'] if appendix else ['합산재무제표','대학재무제표']
+    labels=['재무제표','재무상태표 부속명세서 (선택)','운영계산서 부속명세서 (선택)'] if appendix else ['합산재무제표']
     form=ttk.Frame(frame)
     if not appendix:form.pack(fill='x')
     form.columnconfigure(1,weight=1)
@@ -388,31 +388,53 @@ def open_statement_verify(parent,desktop,center,open_file,appendix=False):
         def choose(target=var):
             p=filedialog.askopenfilename(parent=window,initialdir=str(desktop()/'settings'),filetypes=[('Excel','*.xls *.xlsx *.xlsm')])
             if p:target.set(p)
-        button=ttk.Button(form,text='선택',command=choose);button.grid(row=i,column=2,padx=(8,0));jobs.controls.append(button)
+        button=ttk.Button(form,text='선택' if appendix else '파일 업로드',command=choose);button.grid(row=i,column=2,padx=(8,0));jobs.controls.append(button)
     mode=tk.StringVar(value='자금계산서 검증');modes={c['title']:k for k,c in STATEMENT_CONFIG.items()}
     if not appendix:
-        box=ttk.Combobox(frame,textvariable=mode,values=list(modes),state='readonly');box.pack(anchor='w',pady=10);jobs.controls.append(box)
+        filters=ttk.Frame(frame);filters.pack(anchor='w',pady=10)
+        ttk.Label(filters,text='회계연도').pack(side='left',padx=(0,6))
+        year_box=ttk.Combobox(filters,textvariable=selected_year,state='readonly',width=8)
+        year_box._q.setAccessibleName('회계연도');year_box.pack(side='left',padx=(0,12))
+        box=ttk.Combobox(filters,textvariable=mode,values=list(modes),state='readonly')
+        box._q.setAccessibleName('검증 구분');box.pack(side='left');jobs.controls.extend([year_box,box])
+        years={}
+        def selection_changed(*_):
+            tree.delete(*tree.get_children())
+            year=selected_year.get()
+            status.set(f'{year}회계연도 대학 재무제표 · {mode.get()}' if year else '저장된 대학 재무제표가 없습니다.')
+        def show_years(found):
+            years.update(found)
+            year_box.configure(values=list(found))
+            selected_year.set(next(iter(found),''))
+            selection_changed()
+        year_box.bind('<<ComboboxSelected>>',selection_changed)
+        box.bind('<<ComboboxSelected>>',selection_changed)
+        paths[0].trace_add('write',selection_changed)
         ttk.Label(frame,text='자금계산서는 C↔I열 절댓값, 재무상태표·운영계산서는 C↔E열을 비교합니다.',style='Muted.TLabel').pack(anchor='w')
     else:ttk.Label(frame,text='빈 금액은 0원으로 비교합니다. 차이가 있거나 시트가 없으면 확인필요로 표시합니다.',style='Muted.TLabel').pack(anchor='w',pady=8)
     cols=['구분','과목','재무제표','비교 금액','차이','결과'] if appendix else ['과목','대학 금액','합산 금액','차이','결과','비고']
     def execute():
         nonlocal last_result,last_target
         selected=[v.get().strip() for v in paths]
-        if not selected[0] or (not appendix and not selected[1]) or (appendix and not any(selected[1:])):
-            messagebox.showinfo('자료 선택','선택 연도의 저장된 재무제표와 부속명세서를 확인하세요.' if appendix else '필수 원본 파일을 선택하세요.',parent=window);return
-        tree.delete(*tree.get_children());target=output_path(selected[0],title);selected_mode=modes[mode.get()]
+        if not selected[0] or (appendix and not any(selected[1:])):
+            messagebox.showinfo('자료 선택','선택 연도의 저장된 재무제표와 부속명세서를 확인하세요.' if appendix else '합산재무제표 파일을 업로드하세요.',parent=window);return
+        year_to_verify=selected_year.get()
+        if not appendix:
+            school=years.get(year_to_verify)
+            if school is None:
+                messagebox.showinfo('대학 재무제표','재무제표 조회에서 해당 회계연도 자료를 먼저 등록하세요.',parent=window);return
+        tree.delete(*tree.get_children());target=output_path(selected[0],title if appendix else f'{year_to_verify}회계연도 {title}');selected_mode=modes[mode.get()]
         if appendix:
             last_result=None;last_target=None;excel.configure(state='disabled')
-        year_to_verify=selected_year.get() if appendix else None
         def work():
             if appendix:
                 from contextlib import ExitStack
                 from statement_database import StatementSource,export_source
                 with ExitStack() as stack:
                     snapshots=[str(stack.enter_context(export_source(StatementSource(Path(path),year_to_verify)))) if path else None for path in selected]
-                    result=run_statement_appendix_verification('.',*snapshots)
+                    result=run_statement_appendix_verification('.',*snapshots,fiscal_year=year_to_verify)
                 return target,result
-            return build_combined_statement_verify_workbook(selected_mode,*selected,str(target))
+            return build_combined_statement_verify_workbook(selected_mode,selected[0],school,str(target))
         def done(value):
             nonlocal last_result,last_target
             path,result=value
@@ -449,6 +471,9 @@ def open_statement_verify(parent,desktop,center,open_file,appendix=False):
     tree=table(frame,cols)
     for index in ((2,3,4) if appendix else (1,2,3)):tree.column(cols[index],anchor='e')
     tree.column('결과',anchor='center')
+    if not appendix:
+        settings=desktop()/'settings'
+        jobs.run(lambda:viewer_statements(settings),show_years)
     if appendix:
         tree.tag_configure('attention',background='#FDE8E8',foreground='#7F1D1D')
         tree._q.setSortingEnabled(False);tree.proxy.sort(-1)

@@ -53,6 +53,13 @@ BALANCE_SHEET_MAPPING: dict[str, tuple] = {
     "기본금조정": ("기본금명세서", "G15"),
     "운영차액": ("기본금명세서", "G18"),
     "임의연구적립금": ("적립금명세서", "H11"),
+    "임의건축적립금": ("적립금명세서", "H12"),
+    "임의장학적립금": ("적립금명세서", "H15"),
+    "임의특정목적적립금": ("적립금명세서", "H17"),
+}
+
+# Through FY2025 the building reserve had two amounts and the following rows differed.
+LEGACY_RESERVE_MAPPING = {
     "임의건축적립금": ("적립금명세서", "H12+H13"),
     "임의장학적립금": ("적립금명세서", "H14"),
     "임의특정목적적립금": ("적립금명세서", "H16"),
@@ -380,6 +387,7 @@ def run_statement_appendix_verification(
     fs_path: str,
     balance_supp_path: str | None = None,
     operation_supp_path: str | None = None,
+    *, fiscal_year: int | str | None = None,
 ) -> dict[str, Any]:
     _ = project_root
     if not fs_path:
@@ -392,7 +400,13 @@ def run_statement_appendix_verification(
     if balance_supp_path:
         all_items.extend(_verify_unused_carry_forward_items(fs_path, balance_supp_path))
         fs_amounts_bs = _extract_fs_amounts(fs_path, "재무상태표(전체)")
-        all_items.extend(_verify_by_mapping(fs_amounts_bs, balance_supp_path, BALANCE_SHEET_MAPPING, "재무상태표"))
+        if fiscal_year is None:
+            from statement_loader import extract_year_from_path
+            fiscal_year = extract_year_from_path(Path(fs_path))
+        mapping = BALANCE_SHEET_MAPPING
+        if fiscal_year and int(fiscal_year) <= 2025:
+            mapping = mapping | LEGACY_RESERVE_MAPPING
+        all_items.extend(_verify_by_mapping(fs_amounts_bs, balance_supp_path, mapping, "재무상태표"))
 
     if operation_supp_path:
         fs_amounts_is = _extract_fs_amounts(fs_path, "운영계산서(전체)")

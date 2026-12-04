@@ -6,6 +6,9 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
+from statement_database import StatementSource, iter_analysis_sheets
+from statement_exporter import TYPE_LABEL, statement_sheet_key
+
 import pandas as pd
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font, PatternFill
@@ -101,52 +104,26 @@ def _format_decimal(value: Decimal | None) -> str:
     return format(float(normalized), ",")
 
 
-def _extract_column_records(path: str, value_col_idx: int) -> dict[str, list[dict[str, Any]]]:
-    src = Path(path).resolve()
-    if not src.exists():
-        raise FileNotFoundError(f"파일을 찾을 수 없습니다: {src}")
-
-    df = _read_first_sheet(str(src))
-    grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
-
-    for row_idx in range(len(df.index)):
-        raw = df.iat[row_idx, 0] if len(df.columns) > 0 else None
-        key = _stringify_cell(raw)
-        if not key:
-            continue
-        value = df.iat[row_idx, value_col_idx] if len(df.columns) > value_col_idx else None
-        grouped[key].append(
-            {
-                "row_no": row_idx + 1,
-                "raw_text": key,
-                "amount": _parse_number(value),
-            }
-        )
-    return dict(grouped)
+def _column_records(rows, value_col_idx: int) -> list[dict[str, Any]]:
+    records = []
+    for row_no, row in enumerate(rows, 1):
+        key = _stringify_cell(row[0]) if row else ""
+        if key:
+            value = row[value_col_idx] if len(row) > value_col_idx else None
+            records.append({"row_no": row_no, "raw_text": key, "amount": _parse_number(value)})
+    return records
 
 
-def _extract_column_record_sequence(path: str, value_col_idx: int) -> list[dict[str, Any]]:
-    src = Path(path).resolve()
-    if not src.exists():
-        raise FileNotFoundError(f"파일을 찾을 수 없습니다: {src}")
-
-    df = _read_first_sheet(str(src))
-    rows: list[dict[str, Any]] = []
-
-    for row_idx in range(len(df.index)):
-        raw = df.iat[row_idx, 0] if len(df.columns) > 0 else None
-        key = _stringify_cell(raw)
-        if not key:
-            continue
-        value = df.iat[row_idx, value_col_idx] if len(df.columns) > value_col_idx else None
-        rows.append(
-            {
-                "row_no": row_idx + 1,
-                "raw_text": key,
-                "amount": _parse_number(value),
-            }
-        )
-    return rows
+def _school_rows(source, statement_type):
+    if isinstance(source, StatementSource):
+        sheets = list(iter_analysis_sheets(source, lambda name: statement_sheet_key(name) == (statement_type, "all")))
+        label = f"{source.year}회계연도 {TYPE_LABEL[statement_type]}(전체)"
+        if not sheets:
+            raise ValueError(f"저장된 대학 재무제표에 {label} 시트가 없습니다.")
+        if len(sheets) > 1:
+            raise ValueError(f"저장된 대학 재무제표에 {label} 시트가 중복됩니다.")
+        return sheets[0][1]
+    return _read_first_sheet(str(source)).itertuples(index=False, name=None)
 
 
 def _join_values(records: list[dict[str, Any]], amount_label: str) -> str:
@@ -162,19 +139,20 @@ def _join_values(records: list[dict[str, Any]], amount_label: str) -> str:
 def build_combined_statement_verify_workbook(
     statement_type: str,
     combined_source_path: str,
-    school_source_path: str,
+    school_source_path: str | StatementSource,
     out_path: str,
 ) -> tuple[str, dict[str, Any]]:
     config = STATEMENT_CONFIG.get(statement_type)
     if not config:
         raise ValueError("지원하지 않는 검증 구분입니다.")
 
-    school_records = _extract_column_records(school_source_path, value_col_idx=int(config["school_col_idx"]))
-    combined_records = _extract_column_records(combined_source_path, value_col_idx=int(config["combined_col_idx"]))
-    school_sequence = _extract_column_record_sequence(school_source_path, value_col_idx=int(config["school_col_idx"]))
+    school_sequence = _column_records(_school_rows(school_source_path, statement_type), config["school_col_idx"])
+    combined_rows = _read_first_sheet(combined_source_path).itertuples(index=False, name=None)
+    combined_records = defaultdict(list)
+    for record in _column_records(combined_rows, config["combined_col_idx"]):
+        combined_records[record["raw_text"]].append(record)
 
-    all_keys = set(school_records) | set(combined_records)
-    if not all_keys:
+    if not school_sequence and not combined_records:
         raise ValueError("비교할 A열 텍스트를 찾지 못했습니다.")
 
     out = Path(out_path).resolve()

@@ -50,17 +50,47 @@ class WorkflowTests(unittest.TestCase):
         print('Appendix results:',{s:results.count(s) for s in set(results)})
         book.close()
     def test_combined_verification(self):
-        files=[]
-        for name,values in [('combined',[['현금',None,100]]),('school',[['현금']+[None]*7+[100]])]:
-            p=self.folder/(name+'.xlsx');b=Workbook()
-            for row in values:b.active.append(row)
-            b.save(p);b.close();files.append(str(p))
+        from statement_database import register_statement
+        settings=self.folder/'settings'
+        school=self.folder/'university.xlsx'
+        book=Workbook();book.active.title='자금계산서(전체)'
+        book.active.append(['현금']+[None]*7+[-100])
+        book.create_sheet('재무상태표(등록금)').append(['현금',None,None,None,12])
+        book.create_sheet('재무상태표(전체)').append(['현금',None,None,None,200])
+        book.create_sheet('운영계산서(전체)').append(['현금',None,None,None,300])
+        for sheet in book:
+            sheet.insert_rows(1);sheet['A1']='과목'
+        book.save(school)
+        register_statement(school,settings,2026)
+        book['재무상태표(전체)']['E2']=400
+        book.save(school);book.close()
+        register_statement(school,settings,2025,allow_replace=True)
+        school.unlink()
+        combined=self.folder/'combined.xlsx'
+        book=Workbook();book.active.append(['현금',None,100]);book.save(combined);book.close()
         open_statement_verify(self.root,lambda:self.folder,lambda *a:None,self.opened.append)
-        w=self.window();buttons=[b for b in w._q.findChildren(q.W.QPushButton) if b.text()=='선택']
-        for button,path in zip(buttons,files):
-            with patch.object(q.filedialog,'askopenfilename',return_value=path):button.click()
-        self.click(w,'검증 · 결과 저장');self.wait(lambda:bool(self.opened))
-        self.assertIn('일치 1건',w._work_status.get())
+        w=self.window()
+        self.wait(lambda:'2026회계연도' in w._work_status.get())
+        boxes={b.accessibleName():b for b in w._q.findChildren(q.W.QComboBox)}
+        buttons=[b.text() for b in w._q.findChildren(q.W.QPushButton)]
+        self.assertEqual(buttons.count('파일 업로드'),1)
+        self.assertNotIn('선택',buttons)
+        with patch.object(q.filedialog,'askopenfilename',return_value=str(combined)) as choose:
+            self.click(w,'파일 업로드')
+            for year,mode,amount in [('2026','자금계산서 검증',-100),('2026','재무상태표 검증',200),
+                                     ('2026','운영계산서 검증',300),('2025','재무상태표 검증',400)]:
+                boxes['회계연도'].setCurrentText(year)
+                boxes['검증 구분'].setCurrentText(mode)
+                self.opened.clear()
+                self.click(w,'검증 · 결과 저장');self.wait(lambda:bool(self.opened))
+                result=load_workbook(self.opened[0],read_only=True)
+                try:
+                    row=next(r for r in result.active.values if r[0]=='현금')
+                    self.assertEqual(row[0],'현금')
+                    self.assertIn(f'={amount}',row[1])
+                    self.assertEqual(row[5],'일치' if amount==-100 else '불일치')
+                finally:result.close()
+            choose.assert_called_once()
     def test_ledger_registration_survives_reopen_without_original(self):
         p=self.folder/'2024원장.xlsx';b=Workbook();s=b.active;s.append(LEDGER_COLUMNS)
         record=dict.fromkeys(LEDGER_COLUMNS,'');record.update(년도='2024',회계일자='20240301',차변=1234,대변=0,적요='거래 검증')
