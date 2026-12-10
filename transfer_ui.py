@@ -2,7 +2,7 @@
 from pathlib import Path
 import qt_ui as tk
 from qt_ui import ttk,filedialog,messagebox
-from transfer_text import find_accounts,load_accounts,matches,make_text
+from transfer_text import find_accounts,matches,make_text
 from transfer_accounts import DATABASE,read_accounts,import_accounts,normalize_source
 from ui_theme import dark_titlebar,BG
 
@@ -36,7 +36,7 @@ def open_transfer(parent,desktop,center,open_file):
                 if not target.exists():shutil.copy2(candidate,target)
                 report=import_accounts(candidate,local);chosen=local
             else:chosen=local if local.exists() else candidate or (DATABASE if DATABASE.exists() else find_accounts(folder))
-            data=read_accounts(chosen) if chosen.suffix.lower()=='.sqlite3' else load_accounts(chosen)
+            data=read_accounts(chosen) if chosen.suffix.lower()=='.sqlite3' else normalize_source(chosen)[0]
             return chosen,data,report
         def done(value):
             nonlocal accounts,selected_file

@@ -14,9 +14,29 @@ class TransferUpdateTests(unittest.TestCase):
     def test_supplied_reference_parity(self):
         actual,excluded=normalize_source(DATABASE.parent/'originals'/'원본.xls')
         expected=load_accounts(DATABASE.parent/'originals'/'원본수정.xls')
+        removed=[a for a in expected if (a['name'],a['number'])==('한울리더스 아카데미(하나20104)','910-910011-20104')]
+        self.assertEqual(len(removed),1)
+        expected.remove(removed[0])
         self.assertEqual([(a['name'],a['number']) for a in actual],[(a['name'],a['number']) for a in expected])
-        self.assertEqual(len(actual),221);self.assertEqual(excluded,{'법인팀':42,'복지회':9})
+        self.assertEqual(len(actual),220);self.assertEqual(excluded,{'법인팀':42,'복지회':9,'삭제 계좌':1})
         self.assertEqual(read_accounts(),actual)
+
+    def test_old_snapshot_and_two_column_upload_keep_other_20104_account(self):
+        with tempfile.TemporaryDirectory() as folder:
+            folder=Path(folder)
+            source=folder/'계좌목록.xlsx'
+            book=Workbook()
+            book.active.append(['계좌명','계좌번호'])
+            book.active.append(['한울리더스 아카데미(하나20104)','910-910011-20104'])
+            book.active.append(['비등록금운영비(하나20104)','910-910005-20104'])
+            book.save(source);book.close()
+            db=folder/'accounts.sqlite3'
+            result=import_accounts(source,db)
+            self.assertEqual(result['accounts'],1)
+            with sqlite3.connect(db) as c:
+                c.execute('INSERT INTO accounts VALUES(1,2,?,?,2)',('한울리더스 아카데미(하나20104)','910-910011-20104'))
+            self.assertEqual([a['name'] for a in read_accounts(db)],['비등록금운영비(하나20104)'])
+            self.assertEqual(import_accounts(source,db)['accounts'],1)
 
     def test_monthly_snapshots_and_invalid_file(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -51,7 +71,7 @@ class TransferUpdateTests(unittest.TestCase):
                         if predicate():return
                         time.sleep(.01)
                     self.fail(window._work_status.get())
-                wait(lambda:window._work_status.get().startswith('계좌 221개'))
+                wait(lambda:window._work_status.get().startswith('계좌 220개'))
                 buttons={w.text():w for w in window._q.findChildren(q.W.QPushButton)}
                 self.assertNotIn('새로고침',buttons);self.assertNotIn('입력 비우기',buttons)
                 fields={w.accessibleName():w for w in window._q.findChildren(q.W.QLineEdit) if w.accessibleName()}
@@ -65,8 +85,8 @@ class TransferUpdateTests(unittest.TestCase):
                 self.assertEqual(fields['문구 구분'].text(),'자금이체')
                 with patch.object(q.filedialog,'askopenfilename',return_value=str(DATABASE.parent/'originals'/'원본.xls')):buttons['자료 설정'].click()
                 wait(lambda:hasattr(window,'_latest_transfer_import') and not window._read_task.busy)
-                self.assertEqual(window._latest_transfer_import['accounts'],221)
-                self.assertEqual(len(read_accounts(folder/'settings'/'accounts'/'transfer_accounts.sqlite3')),221)
+                self.assertEqual(window._latest_transfer_import['accounts'],220)
+                self.assertEqual(len(read_accounts(folder/'settings'/'accounts'/'transfer_accounts.sqlite3')),220)
         finally:root.destroy()
 
 if __name__=='__main__':unittest.main()

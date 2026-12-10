@@ -10,13 +10,20 @@ from account_verifier import account_key
 DATABASE=Path(__file__).resolve().parent/'data'/'transfer'/'accounts.sqlite3'
 
 
+def _removed_account(name, number):
+    return ''.join(name.split()) == '한울리더스아카데미(하나20104)' and account_key(number) == '91091001120104'
+
+
 def normalize_source(source):
     stream=excel_rows(source,1)
     try:
         headers=[re.sub(r'\s+','',str(value or '')) for value in next(stream,[])]
         if not {'관리부서','예적금명','계좌번호'}.issubset(headers):
             if {'예금종류','사용여부','예적금코드'}&set(headers):raise ValueError('원본의 관리부서·예적금명·계좌번호 열을 확인하세요.')
-            return load_accounts(source),{}
+            accounts=load_accounts(source)
+            kept=[item for item in accounts if not _removed_account(item['name'],item['number'])]
+            removed=len(accounts)-len(kept)
+            return kept,{'삭제 계좌':removed} if removed else {}
         accounts=[];excluded=Counter()
         for source_row,values in enumerate(stream,2):
             row={name:values[i] if i<len(values) else None for i,name in enumerate(headers)}
@@ -27,8 +34,11 @@ def normalize_source(source):
             if isinstance(number,(int,float)) and number==int(number):number=str(int(number))
             number=str(number or '').strip()
             if not name or not account_key(number):raise ValueError(f'{source_row}행의 계좌명·계좌번호를 확인하세요.')
+            if _removed_account(name,number):
+                excluded['삭제 계좌']+=1
+                continue
             accounts.append({'name':name,'number':number,'row':source_row})
-        if not accounts:raise ValueError('사용할 자금이체 계좌가 없습니다.')
+        if not accounts and not excluded['삭제 계좌']:raise ValueError('사용할 자금이체 계좌가 없습니다.')
         accounts.sort(key=lambda account:account['number'])
         return accounts,dict(excluded)
     finally:stream.close()
@@ -37,7 +47,8 @@ def normalize_source(source):
 def read_accounts(database=DATABASE):
     with sqlite3.connect(Path(database).resolve().as_uri()+'?mode=ro',uri=True) as connection:
         return [{'name':name,'number':number,'row':row} for name,number,row in connection.execute(
-            'SELECT a.name,a.number,a.source_row FROM accounts a JOIN active v ON v.import_id=a.import_id ORDER BY a.position')]
+            'SELECT a.name,a.number,a.source_row FROM accounts a JOIN active v ON v.import_id=a.import_id ORDER BY a.position')
+                if not _removed_account(name,number)]
 
 
 def import_accounts(source,database=DATABASE):
