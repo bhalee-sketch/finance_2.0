@@ -96,15 +96,40 @@ def main():
             except (ValueError,OSError) as e:
                 messagebox.showerror('폴더 생성 실패',str(e),parent=window)
         def open_offset():
-            from tax_invoice_offset import open_picker
-            open_picker(window,path.get(),center_window,open_result_file)
+            if busy or export_task.busy:
+                return
+            source = filedialog.askopenfilename(
+                parent=window, initialdir=path.get(), title='상계할 원본 Excel 선택',
+                filetypes=[('Excel', '*.xls *.xlsx *.xlsm')])
+            if not source:
+                return
+
+            def work():
+                from result_paths import result_path
+                from tax_invoice_offset import generate_with_counts
+                return generate_with_counts(source, result_path('세금계산서 미처리 상계'))
+
+            def done(result):
+                target, remaining, excluded = result
+                status.set(f'상계 완료 · 미처리 잔여 {remaining:,}건 · 상계 제외 {excluded:,}건 · {target}')
+                try:
+                    open_result_file(target)
+                except (OSError, subprocess.SubprocessError) as exc:
+                    messagebox.showwarning('상계 결과 저장 완료 · 열기 실패', f'{target}\n{exc}', parent=window)
+
+            def failed(error):
+                status.set('미처리 상계 중단 · 선택한 파일을 확인하세요.')
+                messagebox.showerror('미처리 상계 중단', str(error), parent=window)
+
+            export_task.run(work, done, failed)
         def open_download():
             from hometax_ui import open_hometax
             selected_month=int(choice.get()[:-1]) if mode.get()=='월 단위 검증' else PERIODS[choice.get()][0]
             open_hometax(window,path.get(),year.get(),selected_month,center_window,open_result_file)
         button=ttk.Button(folder_actions,text='검증 실행',command=lambda:execute(),style='Primary.TButton',padding=(10,5))
         button.pack(side='right',padx=(8,0))
-        ttk.Button(folder_actions,text='미처리 상계',command=open_offset).pack(side='right',padx=(8,0))
+        offset_button=ttk.Button(folder_actions,text='미처리 상계',command=open_offset)
+        offset_button.pack(side='right',padx=(8,0))
         ttk.Button(folder_actions,text='연도 폴더 만들기',command=create_folders).pack(side='right')
         def export_school():
             from school_export_ui import open_school_export
@@ -184,7 +209,7 @@ def main():
             nonlocal busy,verified_workbook,excel_path
             try: success, result=messages.get_nowait()
             except queue.Empty: window.after(100,poll); return
-            busy=False; button.configure(state='normal'); status.set('검증 완료' if success else '자료 확인 필요')
+            busy=False; button.configure(state='normal'); offset_button.configure(state='normal'); status.set('검증 완료' if success else '자료 확인 필요')
             if success:
                 workbook,issue_sheets=result
                 if verified_workbook is not None:verified_workbook.close()
@@ -203,7 +228,7 @@ def main():
                 messagebox.showerror('연도 설정 확인',str(e),parent=window)
                 return
             label=f'{year.get().strip()}_{choice.get()}'
-            busy=True; button.configure(state='disabled'); excel_button.configure(state='disabled'); results.clear(); status.set('엑셀 자료를 검증하고 있습니다…')
+            busy=True; button.configure(state='disabled'); offset_button.configure(state='disabled'); excel_button.configure(state='disabled'); results.clear(); status.set('엑셀 자료를 검증하고 있습니다…')
             def work():
                 try:
                     result=run(folder,months,label,save=False)

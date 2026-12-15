@@ -5,12 +5,53 @@ import sys,tempfile,time,unittest
 from unittest.mock import patch
 from contextlib import ExitStack
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
-from openpyxl import Workbook
+from openpyxl import Workbook,load_workbook
 import qt_ui as q
 import app
 from tax_result_view import read_issue_sheets
 
 class TaxResultTests(unittest.TestCase):
+    def test_blank_item_correction_requires_unique_pair(self):
+        from tax_invoice_offset import generate_with_counts, offset_rows
+        original = ['123-45-67890', None, '318,182.', '31,818.', '350,000.', '일반']
+        correction = ['1234567890', '  ', '-318,182.', '-31,818.', '-350,000.', '일반(수정)']
+        context = ('2026.11.02', '매입', '세금계산서')
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / '원본.xlsx'
+            book = Workbook()
+            book.active.append(['사업자번호','품목','공급가액','세액','합계금액','분류',
+                                '작성일자','매입/출','계산서종류','Email','발행일자'])
+            book.active.append([*original, *context, None, '2026.11.02'])
+            book.active.append([*correction, *context, None, '2026.11.03'])
+            book.save(source)
+            book.close()
+            path, remaining, removed = generate_with_counts(source, Path(folder) / '결과.xlsx')
+            self.assertEqual((remaining, removed), (0, 2))
+            result = load_workbook(path, read_only=True)
+            try:
+                summary = dict(result['처리요약'].values)
+                self.assertEqual(summary['품목 공란 수정 상계 쌍'], 1)
+                self.assertEqual(summary['상계 판정 불가 행'], 0)
+                self.assertEqual(result['상계제외']['E4'].value, 0)
+            finally:
+                result.close()
+
+        for rows, contexts in [
+            ([original, original, correction], [context] * 3),
+            ([original, correction, correction], [context] * 3),
+            ([original, correction], None),
+            ([original, correction], [context, None]),
+            ([original, correction], [context, ('2026.11.03', '매입', '세금계산서')]),
+            ([original, correction], [context, ('2026.11.02', '매출', '세금계산서')]),
+            ([original, correction], [context, ('2026.11.02', '매입', '계산서')]),
+            ([original, correction[:-1] + ['일반']], [context] * 2),
+            ([original, correction[:3] + [-31817] + correction[4:]], [context] * 2),
+        ]:
+            with self.subTest(rows=rows, contexts=contexts):
+                removed, counts = offset_rows(rows, range(6), contexts)
+                self.assertFalse(removed)
+                self.assertEqual(counts['상계 판정 불가 행'], len(rows))
+
     def test_verify_in_memory_does_not_request_output_path(self):
         from verifier import run,KINDS
         with tempfile.TemporaryDirectory() as folder:
@@ -34,6 +75,69 @@ class TaxResultTests(unittest.TestCase):
                 self.assertEqual(set(root.rglob('*.xlsx')),before)
             finally:result.close()
 
+    def test_offset_picks_file_directly_and_opens_remaining_rows(self):
+        with tempfile.TemporaryDirectory() as folder, ExitStack() as stack:
+            folder = Path(folder)
+            source = folder / '미처리.xlsx'
+            book = Workbook()
+            sheet = book.active
+            sheet.append(['사업자번호','품목','공급가액','세액','합계금액','분류'])
+            for item, price in [('취소', 100), ('취소', -100), ('잔여', 200)]:
+                sheet.append(['1234567890', item, price, price // 10, price * 11 // 10, '일반'])
+            book.save(source)
+            book.close()
+            original = source.read_bytes()
+            stack.enter_context(patch.object(app, 'desktop', return_value=folder))
+            stack.enter_context(patch('result_paths.desktop_dir', return_value=folder))
+            stack.enter_context(patch('startup_update.check_on_start'))
+            stack.enter_context(patch.object(q.Tk, 'mainloop'))
+            opener = stack.enter_context(patch.object(app, 'open_result_file'))
+            errors = stack.enter_context(patch.object(q.messagebox, 'showerror'))
+            picker = stack.enter_context(patch.object(q.filedialog, 'askopenfilename',
+                side_effect=['', str(folder / 'missing.xlsx'), str(source)]))
+            app.main()
+            root = q._default_root
+            stack.callback(root.destroy)
+            workspace = root._launcher.workspace
+            workspace.open('g2c0')
+            window = workspace.tabs['g2c0']
+            q.application().processEvents()
+            offset = next(b for b in window._q.findChildren(q.W.QPushButton) if b.text() == '미처리 상계')
+
+            def wait_for_task():
+                deadline = time.monotonic() + 5
+                while window._read_task.busy and time.monotonic() < deadline:
+                    q.application().processEvents()
+                    time.sleep(.01)
+                self.assertFalse(window._read_task.busy)
+                self.assertTrue(offset.isEnabled())
+
+            previous = window._work_status.get()
+            offset.click()
+            picker.assert_called_once()
+            self.assertIs(picker.call_args.kwargs['parent'], window)
+            self.assertEqual(previous, window._work_status.get())
+            offset.click()
+            wait_for_task()
+            errors.assert_called_once()
+            opener.assert_not_called()
+            offset.click()
+            wait_for_task()
+            self.assertEqual(picker.call_count, 3)
+            opener.assert_called_once()
+            self.assertIn('미처리 잔여 1건 · 상계 제외 2건', window._work_status.get())
+            self.assertEqual(original, source.read_bytes())
+            target = Path(opener.call_args.args[0])
+            self.assertEqual(target.parent, folder / '검증결과')
+            result = load_workbook(target, read_only=True)
+            try:
+                self.assertEqual(result.active.title, '미처리결과')
+                self.assertEqual(result.active['B2'].value, '잔여')
+                self.assertEqual(result.active['E3'].value, 220)
+                self.assertEqual(result['상계제외'].max_row, 4)
+            finally:
+                result.close()
+
     def test_filter_and_embedded_result_after_verification(self):
         with tempfile.TemporaryDirectory() as folder,ExitStack() as stack:
             folder=Path(folder);output=folder/'result.xlsx';book=Workbook();book.active.title='검증요약'
@@ -51,7 +155,6 @@ class TaxResultTests(unittest.TestCase):
             stack.enter_context(patch('startup_update.check_on_start'))
             stack.enter_context(patch.object(q.Tk,'mainloop'))
             opener=stack.enter_context(patch.object(app,'open_result_file'))
-            from openpyxl import load_workbook
             memory_book=load_workbook(output)
             from decimal import Decimal
             memory_book['01월_매입세금']['D3']=Decimal('-22000.25')

@@ -78,13 +78,21 @@ def load_source(path):
 def offset_rows(rows,cols,contexts=None):
     business,item,cs,ct,cg,kind=cols
     groups=defaultdict(list);values={};modified={};removed=set();counts={'1:1 상계 쌍':0,'3건 상계 조합':0,'잔여 그룹 일괄 상계':0,'상계 판정 불가 행':0,'3건 탐색 생략 그룹':0,'0원 제외':0,'품목 변경 수정 상계 쌍':0}
+    blank_items = set()
+    counts['품목 공란 수정 상계 쌍'] = 0
     for i,row in enumerate(rows):
         cell=lambda c:row[c] if c<len(row) else None
         biz=text(cell(business)).replace('-','').replace(' ','').casefold();name=re.sub(r'\s+','',text(cell(item))).casefold()
         numbers=tuple(amount(cell(c)) for c in (cs,ct,cg))
         if all(v==0 for v in numbers):removed.add(i);counts['0원 제외']+=1;continue
-        if not biz or not name or any(v is None for v in numbers):counts['상계 판정 불가 행']+=1;continue
-        values[i]=numbers;modified[i]='일반(수정)' in text(cell(kind)).casefold();groups[biz,name].append(i)
+        if not biz or any(v is None for v in numbers):counts['상계 판정 불가 행']+=1;continue
+        values[i]=numbers
+        modified[i]='일반(수정)' in text(cell(kind))
+        if name:
+            groups[biz,name].append(i)
+        else:
+            # Empty items are eligible only for the unique correction-pair check.
+            blank_items.add(i)
     for group in groups.values():
         for include_modified in (False,True):
             buckets=defaultdict(deque)
@@ -117,17 +125,32 @@ def offset_rows(rows,cols,contexts=None):
         for i,numbers in values.items():
             if i not in removed and contexts[i] is not None:
                 biz=text(rows[i][business]).replace('-','').replace(' ','').casefold()
-                residual[(biz,contexts[i],numbers)].append(i)
-        for (biz,context,numbers),indices in list(residual.items()):
-            opposite=residual.get((biz,context,tuple(-v for v in numbers)),[])
-            if len(indices)==len(opposite)==1:
-                i,j=indices[0],opposite[0]
-                if i!=j and i not in removed and j not in removed and (modified[i] or modified[j]):
-                    removed.update((i,j));counts['품목 변경 수정 상계 쌍']+=1
+                residual[(biz,contexts[i],i in blank_items,numbers)].append(i)
+        for (biz,context,blank,numbers),indices in residual.items():
+            opposite=residual.get((biz,context,blank,tuple(-v for v in numbers)),[])
+            if len(indices) != 1 or len(opposite) != 1:
+                continue
+            i, j = indices[0], opposite[0]
+            if i >= j or not (modified[i] or modified[j]):
+                continue
+            if blank:
+                kinds = {text(rows[k][kind]) for k in (i, j) if kind < len(rows[k])}
+                if kinds != {'일반', '일반(수정)'}:
+                    continue
+                counts['품목 공란 수정 상계 쌍'] += 1
+            else:
+                counts['품목 변경 수정 상계 쌍'] += 1
+            removed.update((i, j))
+    counts['상계 판정 불가 행'] += len(blank_items - removed)
     return removed,counts
 
 
-def generate(source,target):
+def generate(source, target):
+    path, _, _ = generate_with_counts(source, target)
+    return path
+
+
+def generate_with_counts(source, target):
     source=Path(source);target=Path(target)
     if source.resolve()==target.resolve():raise ValueError('원본 파일과 다른 이름으로 저장하세요.')
     if target.suffix.lower()!='.xlsx':raise ValueError('결과는 .xlsx 파일로 저장하세요.')
@@ -160,25 +183,6 @@ def generate(source,target):
         for c in ws[head+1]:
             c.font=copy(ws.cell(1,c.column).font);c.fill=copy(ws.cell(1,c.column).fill)
     summary=wb.create_sheet('처리요약')
-    for row in [('항목','내용'),('원본',str(source)),('원본 행 수',len(data)),('미처리 잔여',len(data)-len(removed)),('상계 제외',len(removed)),*counts.items(),('기준','사업자번호·공백 정규화 품목별 세 금액 상계. 품목 변경은 사업자·작성일·매입/출·계산서종류가 같고 유일한 수정 취소 쌍만 추가 상계. 0원 제외.'),('참고','판정 불가 행은 미처리결과에 유지됩니다. 원본 서식/매크로/수식 대신 읽은 셀 값을 저장합니다.')]:append_row(summary,row)
+    for row in [('항목','내용'),('원본',str(source)),('원본 행 수',len(data)),('미처리 잔여',len(data)-len(removed)),('상계 제외',len(removed)),*counts.items(),('기준','사업자번호·공백 정규화 품목별 세 금액 상계. 품목 변경 또는 양쪽 공란은 사업자·작성일·매입/출·계산서종류가 같고 유일한 수정 취소 쌍만 추가 상계. 0원 제외.'),('참고','판정 불가 행은 미처리결과에 유지됩니다. 원본 서식/매크로/수식 대신 읽은 셀 값을 저장합니다.')]:append_row(summary,row)
     format_sheet(summary);wb.active=1
-    return save_atomic(wb,target)
-
-
-def open_picker(parent,initialdir,center,open_file):
-    from qt_ui import ttk,filedialog,messagebox
-    from finance_ui import shell,saved
-    window,body,status,jobs=shell(parent,'세금계산서 미처리 상계',center)
-    center(window,740,300)
-    ttk.Label(body,text='취소·수정 내역 상계',style='Section.TLabel').pack(anchor='w')
-    ttk.Label(body,text='원본 Excel을 선택하면 원자료·미처리결과·상계제외를 새 파일로 저장합니다.\n공백 차이·유일한 수정 취소 쌍을 포함해 상계하고 0원 행을 제외합니다.',wraplength=680).pack(anchor='w',pady=12)
-    def execute():
-        source=filedialog.askopenfilename(parent=window,initialdir=initialdir,title='상계할 원본 Excel 선택',filetypes=[('Excel','*.xls *.xlsx *.xlsm')])
-        if not source:return
-        from result_paths import result_path
-        target=result_path('세금계산서 미처리 상계')
-        if not target:return
-        if Path(source).resolve()==Path(target).resolve():messagebox.showerror('저장 위치','원본과 다른 파일 이름을 지정하세요.',parent=window);return
-        jobs.run(lambda:generate(source,target),lambda p:saved(window,status,open_file,p))
-    status.set('원본은 유지하며, 결과는 새 xlsx 파일로 저장한 뒤 자동으로 엽니다.')
-    button=ttk.Button(body,text='원본 파일 선택 · 미처리 상계',command=execute,style='Primary.TButton');button.pack(fill='x',pady=8);jobs.controls.append(button)
+    return save_atomic(wb,target), len(data)-len(removed), len(removed)

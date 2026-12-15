@@ -46,13 +46,32 @@ class LoanReportTests(unittest.TestCase):
                     self.assertIn('내장 자료 8개', window._work_status.get())
                     self.assertFalse((base/'settings'/'loan-sources.zip').exists())
 
+                    tabs = window._q.findChild(q.W.QTabWidget)
+                    tabs.setCurrentIndex(4)
+                    page = tabs.currentWidget()
+                    picker = page.findChild(q.W.QComboBox)
+                    self.assertEqual(picker.count(), 8)
+                    schedule = page.findChild(q.W.QTableView).model()
+                    first_due = schedule.index(0, 0).data()
+                    picker.setCurrentIndex(1)
+                    self.assertNotEqual(schedule.index(0, 0).data(), first_due)
+                    selected = picker.currentText()
                     year = window._q.findChild(q.W.QSpinBox)
                     year.setValue(2025)
                     self.assertFalse(excel.isEnabled())
                     self.wait_until(lambda: '2025년 차입금 현황' in window._work_status.get() or show_error.called)
+                    self.assertEqual(picker.currentText(), selected)
                     buttons['차입금 자료 갱신'].click()
                     self.wait_until(lambda: '갱신 자료 1개' in window._work_status.get() or show_error.called)
                     show_error.assert_not_called()
+                    self.assertEqual(picker.count(), 1)
+                    self.assertEqual(picker.currentText(), source.name)
+                    self.assertEqual(schedule.rowCount(), 1)
+                    self.assertEqual([schedule.index(0, c).data() for c in range(7)],
+                                     ['2025-02-01', '1,000', '40', '—', '—', '—', '예정'])
+                    labels = {w.accessibleName(): w.text() for w in page.findChildren(q.W.QLabel)}
+                    self.assertEqual(labels['남은 원금'], '1,000원')
+                    self.assertEqual(labels['남은 이자'], '40원')
                     self.assertEqual(source.read_bytes(), original)
                     source.unlink()
                     window.destroy()
@@ -75,7 +94,7 @@ class LoanReportTests(unittest.TestCase):
                     results = window._q.findChild(q.W.QTabWidget)
                     self.assertTrue(results.isVisible())
                     self.assertEqual([results.tabText(i) for i in range(results.count())],
-                                     ['요약', '차입금·이자 상환', '연도별현황', '분기별현황', '조회 연도 상환예정'])
+                                     ['요약', '차입금·이자 상환', '연도별현황', '분기별현황', '개별현황', '조회 연도 상환예정'])
                     summary = results.currentWidget().findChild(q.W.QTableView).model()
                     values = [summary.index(i, 0).data() for i in range(summary.rowCount())]
                     self.assertIn('총 원금', values)
@@ -93,6 +112,8 @@ class LoanReportTests(unittest.TestCase):
                         try:
                             self.assertEqual(exported['2025년_분기별상환예정']['C2'].value, 1000)
                             self.assertEqual(exported['2025년_분기별상환예정']['C3'].value, 40)
+                            self.assertEqual(exported['개별현황']['A2'].value, source.name)
+                            self.assertEqual(exported['개별현황']['C2'].value, 1000)
                         finally:
                             exported.close()
                     excel.click()

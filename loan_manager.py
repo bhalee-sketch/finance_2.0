@@ -101,7 +101,7 @@ def read_rows(path):
     finally:w.close();formulas.close()
 
 
-def analyze(path,scheduled,paid,warnings):
+def analyze(path,scheduled,paid,warnings,*,details=None):
     rows,epoch=read_rows(path)
     last=lambda col:next((numeric(row[col]) for row in reversed(rows) if numeric(row[col])!=0),ZERO)
     totalp=last(2)+last(15);totali=last(5)+last(16)
@@ -121,11 +121,17 @@ def analyze(path,scheduled,paid,warnings):
             for c,label,parsed in ((1,'예정일',due),(10,'납부일',actual)):
                 if row[c] is not None and str(row[c]).strip() and parsed is None:warnings.append([path.name,index,label,'날짜를 해석하지 못했습니다.'])
         principal=numeric(row[2]);interest=numeric(row[5])+numeric(row[16])
+        paid_principal = principal + numeric(row[15]) if actual else None
+        if details is not None and (due or actual):
+            details.append([path.name, due.isoformat() if due else None,
+                            principal if due else None, interest if due else None,
+                            actual.isoformat() if actual else None, paid_principal,
+                            interest if actual else None, '납부' if actual else '예정'])
         if due and (principal or interest):
             key=(due.year,(due.month-1)//3+1)
             scheduled[key][0]+=principal;scheduled[key][1]+=interest
         if actual:
-            principal+=numeric(row[15])
+            principal=paid_principal
             if principal or interest:
                 pp+=principal;pi+=interest;count+=1
                 basis=due or actual;key=(basis.year,(basis.month-1)//3+1)
@@ -162,7 +168,7 @@ def style(wb):
             if row[0].value=='합계':
                 for cell in row:cell.font=Font(bold=True);cell.fill=PatternFill('solid',fgColor='DDEBF7')
         for col in ws.columns:ws.column_dimensions[col[0].column_letter].width=22
-        ws.column_dimensions['A'].width=48 if ws.title=='파일별현황' else 25
+        ws.column_dimensions['A'].width=48 if ws.title in ('파일별현황','개별현황') else 25
         ws.sheet_properties.pageSetUpPr.fitToPage=True;ws.page_setup.orientation='landscape';ws.page_setup.fitToWidth=1;ws.page_setup.fitToHeight=0
     wb['요약'].column_dimensions['B'].width=48
     wb['요약'].auto_filter.ref=None
@@ -183,7 +189,8 @@ def principal_totals(infos):
 def build_loan_report(root,year,*,source_label=None):
     year=target_year(year);files=find_loan_files(root)
     scheduled=defaultdict(lambda:[ZERO,ZERO]);paid=defaultdict(lambda:[ZERO,ZERO]);warnings=[]
-    infos=[analyze(p,scheduled,paid,warnings) for p in files]
+    details = []
+    infos=[analyze(p,scheduled,paid,warnings,details=details) for p in files]
     report_years={y for y,q in scheduled.keys()|paid.keys()}|{y for info in infos for y in info[1:3] if y}
     wb=Workbook();summary=wb.active;summary.title='요약'
     summary.append(['항목','금액',None,'분기',*HEADERS])
@@ -206,6 +213,10 @@ def build_loan_report(root,year,*,source_label=None):
         for q in range(1,5):quarter.append(status_row(f'{y}년 {q}분기',scheduled[y,q],paid[y,q]))
     total=status_row('합계',sum_pair(list(scheduled.values())),sum_pair(list(paid.values())))
     annual.append(total);quarter.append(total)
+    individual = wb.create_sheet('개별현황')
+    individual.append(['차입금 파일', '상환예정일', '예정 원금', '예정 이자', '납부일', '납부 원금', '납부 이자', '상태'])
+    for row in details:
+        individual.append(row)
     selected=wb.create_sheet(f'{year}년_분기별상환예정');selected.append(['차입금명','구분','1분기','2분기','3분기','4분기','전체 합계'])
     for field,label in ((0,'예정원금'),(1,'예정이자'),(2,'소계')):
         values=[scheduled[year,q][field] if field<2 else sum(scheduled[year,q]) for q in range(1,5)]

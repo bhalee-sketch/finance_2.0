@@ -99,7 +99,11 @@ class AuditReviewTests(unittest.TestCase):
                 box.setCurrentIndex(box.findText('전체'))
                 box.activated.emit(box.currentIndex())
                 table.scrollToBottom()
-                QTest.qWait(25)
+                # Qt queues the scrollbar update after measuring the newly visible rows.
+                for _ in range(20):
+                    QTest.qWait(25)
+                    if horizontal.isVisible():
+                        break
                 self.assertTrue(horizontal.isVisible())
                 for heading, value in [('적요', long_memo), ('전표번호', long_voucher)]:
                     index = table.model().index(len(items) - 1, headings.index(heading))

@@ -9,8 +9,87 @@ from finance_ui import apply_widths, content_widths, fill
 from loan_manager import build_uploaded_loan_report, save_loan_report, target_year, upload_loan_sources
 from loan_repayment_ui import install_repayment_tab
 from result_paths import desktop_dir
+from statement_catalog import amount_text
 from statement_ui import table
 from ui_theme import dark_titlebar
+
+
+def install_individual_tab(notebook):
+    page = ttk.Frame(notebook, padding=8)
+    notebook.add(page, text='개별현황')
+    controls = ttk.Frame(page)
+    controls.pack(fill='x', pady=(0, 8))
+    layout = tk.W.QGridLayout(controls._q)
+    layout.setContentsMargins(0, 0, 0, 0)
+    layout.addWidget(tk.W.QLabel('차입금 파일'), 0, 0)
+    picker = tk.W.QComboBox()
+    picker.setAccessibleName('차입금 파일')
+    picker.setSizeAdjustPolicy(tk.W.QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+    layout.addWidget(picker, 0, 1, 1, 4)
+    count = tk.W.QLabel()
+    layout.addWidget(count, 0, 5)
+    amounts = []
+    for i, name in enumerate(('총 원금', '상환 원금', '남은 원금', '총 이자', '상환 이자', '남은 이자')):
+        row, col = 1 + i // 3, 2 * (i % 3)
+        layout.addWidget(tk.W.QLabel(name), row, col)
+        value = tk.W.QLabel()
+        value.setAccessibleName(name)
+        value.setAlignment(tk.C.Qt.AlignmentFlag.AlignRight | tk.C.Qt.AlignmentFlag.AlignVCenter)
+        if name.startswith('남은'):
+            font = value.font()
+            font.setBold(True)
+            value.setFont(font)
+        layout.addWidget(value, row, col + 1)
+        layout.setColumnStretch(col + 1, 1)
+        amounts.append(value)
+
+    tree = table(page, [], auto_scroll=True)
+    schedules = {}
+    summaries = []
+    headers = ()
+    selected = ''
+
+    def render(index):
+        nonlocal selected
+        if index < 0:
+            return
+        selected = picker.itemText(index)
+        picker.setToolTip(selected)
+        info = summaries[index]
+        count.setText(f'전체 기간 · 상환 {info[9]:,}건')
+        for label, value in zip(amounts, info[3:9]):
+            label.setText(f'{amount_text(value)}원')
+        rows = schedules[selected]
+        fill(tree, headers, rows, (1, 2, 4, 5))
+        tree.column('6', anchor='center')
+        apply_widths(tree, content_widths(tree, headers, rows))
+        tree._q.scrollToTop()
+
+    def reset():
+        picker.clear()
+        picker.setToolTip('')
+        schedules.clear()
+        summaries.clear()
+        count.clear()
+        for label in amounts:
+            label.clear()
+        tree.delete(*tree.get_children())
+
+    def load(workbook):
+        nonlocal headers
+        values = workbook['개별현황'].values
+        headers = next(values)[1:]
+        # Both sheets follow the same file order. Keep extensions to distinguish equal stems.
+        for filename, *row in values:
+            schedules.setdefault(filename, []).append(row)
+        summaries.extend(workbook['파일별현황'].iter_rows(min_row=2, values_only=True))
+        with tk.C.QSignalBlocker(picker):
+            picker.addItems(list(schedules))
+            picker.setCurrentIndex(max(0, picker.findText(selected)))
+        render(picker.currentIndex())
+
+    picker.currentIndexChanged.connect(render)
+    return reset, load
 
 
 def open_loans(parent, center, open_file, on_sources_changed=None):
@@ -29,7 +108,7 @@ def open_loans(parent, center, open_file, on_sources_changed=None):
     controls = ttk.Frame(frame)
     controls.pack(side='top', fill='x')
     ttk.Label(controls, text='차입금 관리', style='Section.TLabel').pack(anchor='w')
-    ttk.Label(controls, text='상환 현황과 연도별·분기별 예정액을 확인하세요.',
+    ttk.Label(controls, text='연도별·분기별 예정액과 파일별 상환 내역을 확인하세요.',
               style='Muted.TLabel').pack(anchor='w', pady=(4, 10))
 
     year = tk.StringVar(value=str(date.today().year))
@@ -61,6 +140,8 @@ def open_loans(parent, center, open_file, on_sources_changed=None):
             reset_repayment, load_repayment_if_selected = install_repayment_tab(
                 results, window, storage, year, task, status, open_file
             )
+        elif title == '분기별현황':
+            reset_individual, load_individual = install_individual_tab(results)
     results.pack(fill='both', expand=True, pady=(6, 0))
 
     closing_view = None
@@ -104,6 +185,7 @@ def open_loans(parent, center, open_file, on_sources_changed=None):
             report = None
         exported_path = None
         excel_button.configure(state='disabled')
+        reset_individual()
         for tree in result_tables.values():
             tree.delete(*tree.get_children())
 
@@ -165,6 +247,7 @@ def open_loans(parent, center, open_file, on_sources_changed=None):
                 numeric_end = len(headers)-1 if headers[-1] == '상태' else len(headers)
                 fill(tree, headers, rows, range(numeric_start, numeric_end))
                 apply_widths(tree, content_widths(tree, headers, rows))
+            load_individual(workbook)
             excel_button.configure(state='normal')
             source = '갱신 자료' if storage.is_file() else '내장 자료'
             status.set(f'{selected_year}년 차입금 현황 · {source} {workbook["파일별현황"].max_row-1}개')
