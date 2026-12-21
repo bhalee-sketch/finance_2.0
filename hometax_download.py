@@ -34,7 +34,7 @@ def download_dialog(kind,message):
 def period_visible(text,year,month):
     day=calendar.monthrange(int(year),int(month))[1]
     def date(d):return rf'{int(year)}\s*[-./년]\s*0?{int(month)}\s*[-./월]\s*0?{d}(?:일)?'
-    return bool(re.search(r'거래기간\s*[:：]?\s*'+date(1)+r'\s*[~～]\s*'+date(day)+r'(?!\d)',text))
+    return bool(re.search(r'거래\s*기간\s*[:：]?\s*'+date(1)+r'\s*[~～]\s*'+date(day)+r'(?!\d)',text))
 
 
 def existing_files(folder,kind):

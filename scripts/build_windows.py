@@ -43,17 +43,24 @@ def build(version, output):
             '--distpath', str(output/'frozen'), *options, str(ROOT/entry),
         ], cwd=ROOT, check=True)
 
+    # Pre-generate Windows UIA bindings, including the comtypes.gen package.
+    import comtypes.client
+    comtypes.client.GetModule('UIAutomationCore.dll')
     freeze('packaged_entry.py', 'WorkSpaceApp', [
         '--onedir', '--add-data', f'{ROOT / "assets"};assets',
         '--add-data', f'{ROOT / "templates"};templates',
         '--add-data', f'{assets / "data"};data',
         '--add-data', f'{ROOT / "scripts" / "inspect_school.ps1"};scripts',
-        '--collect-submodules', 'comtypes.tools', '--hidden-import', 'comtypes.gen',
+        '--collect-submodules', 'comtypes.tools', '--collect-submodules', 'comtypes.gen',
         '--hidden-import', 'comtypes.persist', '--hidden-import', 'comtypes.stream',
         '--collect-data', 'playwright', '--hidden-import', 'greenlet',
     ])
-    subprocess.run([str(output/'frozen'/'WorkSpaceApp'/'WorkSpaceApp.exe'), '--check-hometax-uia'],
-                   check=True, timeout=60)
+    check_dir = output/'frozen'/'WorkSpaceApp'
+    check = subprocess.run([str(check_dir/'WorkSpaceApp.exe'), '--check-hometax-uia'], timeout=60)
+    if check.returncode:
+        report = check_dir/'uia-check-error.log'
+        detail = report.read_text(encoding='utf-8') if report.exists() else str(check.returncode)
+        raise RuntimeError('Windows UI Automation check failed: '+detail)
     freeze('installed_launcher.py', 'WorkSpace', ['--onefile'])
     installer = output/'installer'
     installed = installer/'versions'/version

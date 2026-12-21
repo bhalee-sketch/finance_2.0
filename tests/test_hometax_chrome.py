@@ -80,7 +80,7 @@ class Screen:
     def text(self):
         if self.state == 'popup':
             return '내려받기 파일 종류 선택 검색 총 건수 : 1'
-        return '거래기간 2026.11.01 ~ 2026.11.30'
+        return '거래 기간 : 2026.11.01 ~ 2026.11.30'
 
     combos = [(None, '1~1')]
 
