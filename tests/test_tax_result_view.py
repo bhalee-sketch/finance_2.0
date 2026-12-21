@@ -75,7 +75,7 @@ class TaxResultTests(unittest.TestCase):
                 self.assertEqual(set(root.rglob('*.xlsx')),before)
             finally:result.close()
 
-    def test_offset_picks_file_directly_and_opens_remaining_rows(self):
+    def test_offset_preview_and_explicit_export(self):
         from datetime import date
         with tempfile.TemporaryDirectory() as folder, ExitStack() as stack:
             folder = Path(folder)
@@ -84,8 +84,9 @@ class TaxResultTests(unittest.TestCase):
             source = folder / '미처리.xlsx'
             book = Workbook()
             sheet = book.active
+            sheet.append(['세금계산서 목록'])
             sheet.append(['사업자번호','품목','공급가액','세액','합계금액','분류'])
-            for item, price in [('취소', 100), ('취소', -100), ('잔여', 200)]:
+            for item, price in [('취소', 100), ('취소', -100), ('잔여', 2000)]:
                 sheet.append(['1234567890', item, price, price // 10, price * 11 // 10, '일반'])
             book.save(source)
             book.close()
@@ -98,6 +99,7 @@ class TaxResultTests(unittest.TestCase):
             errors = stack.enter_context(patch.object(q.messagebox, 'showerror'))
             picker = stack.enter_context(patch.object(q.filedialog, 'askopenfilename',
                 side_effect=['', str(folder / 'missing.xlsx'), str(source), '']))
+            runner = stack.enter_context(patch('verifier.run'))
             app.main()
             root = q._default_root
             stack.callback(root.destroy)
@@ -106,7 +108,9 @@ class TaxResultTests(unittest.TestCase):
             window = workspace.tabs['g2c0']
             q.application().processEvents()
             offset = next(b for b in window._q.findChildren(q.W.QPushButton) if b.text() == '미처리 상계')
-            links = next(label for label in window._q.findChildren(q.W.QLabel) if '상계 결과 열기' in label.text())
+            excel = next(b for b in window._q.findChildren(q.W.QPushButton) if b.text() == '엑셀로 열기')
+            links = next(label for label in window._q.findChildren(q.W.QLabel) if '저장 폴더' in label.text())
+            self.assertFalse(excel.isEnabled())
             self.assertFalse(links.isVisible())
             loading = stack.enter_context(patch('background_read.LoadingIndicator'))
 
@@ -128,6 +132,7 @@ class TaxResultTests(unittest.TestCase):
             wait_for_task()
             errors.assert_not_called()
             self.assertIn('미처리 상계 중단', window._work_status.get())
+            self.assertFalse(excel.isEnabled())
             self.assertEqual(offset.text(), '미처리 상계')
             opener.assert_not_called()
             offset.click()
@@ -137,26 +142,76 @@ class TaxResultTests(unittest.TestCase):
             wait_for_task()
             loading.assert_not_called()
             self.assertEqual(picker.call_count, 3)
-            opener.assert_called_once()
+            opener.assert_not_called()
+            self.assertFalse((folder / '검증결과').exists())
+            self.assertFalse(links.isVisible())
+            self.assertTrue(excel.isEnabled())
             self.assertIn('미처리 잔여 1건 · 상계 제외 2건', window._work_status.get())
             self.assertEqual(original, source.read_bytes())
+            view = window._tax_results
+            self.assertEqual([view.tabs.tabText(i) for i in range(view.tabs.count())],
+                             ['미처리결과 (1)', '상계제외 (2)', '원자료 (3)', '처리요약'])
+            def shown():
+                return [view.tree.item(item, 'values') for item in view.tree.get_children()]
+            self.assertEqual(shown()[0], ['1234567890', '잔여', '2,000', '200', '2,200', '일반'])
+            self.assertEqual(shown()[1][:5], ['합계', '', '2,000', '200', '2,200'])
+            view.tabs.setCurrentIndex(1)
+            self.assertEqual([r[4] for r in shown()], ['110', '-110', '0'])
+            view.tabs.setCurrentIndex(2)
+            self.assertEqual(len(shown()), 4)
+            view.tabs.setCurrentIndex(3)
+            self.assertIn(['미처리 잔여', '1'], shown())
+            offset.click()  # Cancelling the picker keeps the current preview.
+            self.assertEqual(view.tabs.currentIndex(), 3)
+            opener.assert_not_called()
+            source.unlink()
+            excel.click()
+            wait_for_task()
+            opener.assert_called_once()
             target = Path(opener.call_args.args[0])
             self.assertEqual(target.parent, folder / '검증결과')
+            self.assertTrue(target.name.startswith('세금계산서 미처리 상계_'))
             self.assertTrue(links.isVisible())
-            self.assertEqual(links.toolTip(), str(target))
-            offset.click()
-            self.assertTrue(links.isVisible())
-            links.linkActivated.emit('file')
+            self.assertEqual(links.toolTip(), str(target.parent))
+            excel.click()
+            wait_for_task()
             links.linkActivated.emit('folder')
             self.assertEqual([call.args[0] for call in opener.call_args_list], [target, target, target.parent])
             result = load_workbook(target, read_only=True)
             try:
                 self.assertEqual(result.active.title, '미처리결과')
-                self.assertEqual(result.active['B2'].value, '잔여')
-                self.assertEqual(result.active['E3'].value, 220)
-                self.assertEqual(result['상계제외'].max_row, 4)
+                self.assertEqual(result.active['B3'].value, '잔여')
+                self.assertEqual(result.active['E4'].value, 2200)
+                self.assertEqual(result['상계제외'].max_row, 5)
             finally:
                 result.close()
+
+            verify = next(b for b in window._q.findChildren(q.W.QPushButton) if b.text() == '검증 실행')
+            verified = Workbook()
+            verified.active.append(['금액검증', '금액차이'])
+            verified.active.append(['차이', 750])
+            runner.return_value = verified
+            verify.click()
+            self.assertFalse(excel.isEnabled())
+            deadline = time.monotonic() + 5
+            while not excel.isEnabled() and time.monotonic() < deadline:
+                q.application().processEvents()
+                time.sleep(.01)
+            self.assertEqual(shown(), [['차이', '750']])
+            excel.click()
+            wait_for_task()
+            normal = opener.call_args.args[0]
+            self.assertTrue(normal.name.startswith('세금계산서 검증_'))
+            source.write_bytes(original)
+            with patch.object(q.filedialog, 'askopenfilename', return_value=str(source)):
+                offset.click()
+                wait_for_task()
+            self.assertEqual(view.tabs.tabText(0), '미처리결과 (1)')
+            self.assertEqual(opener.call_args.args[0], normal)
+            excel.click()
+            wait_for_task()
+            self.assertNotIn(opener.call_args.args[0], (target, normal))
+            errors.assert_not_called()
 
     def test_filter_and_embedded_result_after_verification(self):
         with tempfile.TemporaryDirectory() as folder,ExitStack() as stack:

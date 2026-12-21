@@ -96,18 +96,9 @@ def main():
             except (ValueError,OSError) as e:
                 messagebox.showerror('폴더 생성 실패',str(e),parent=window)
         offset_folder = None
-        offset_target = None
-
-        def open_offset_result(link):
-            if offset_target is None or busy or export_task.busy:
-                return
-            try:
-                open_result_file(offset_target.parent if link == 'folder' else offset_target)
-            except (OSError, subprocess.SubprocessError) as exc:
-                status.set(f'상계 결과 열기 실패 · {offset_target} · {exc}')
 
         def open_offset():
-            nonlocal offset_folder, offset_target
+            nonlocal offset_folder
             if busy or export_task.busy:
                 return
             base = Path(path.get()) / year.get()
@@ -119,26 +110,26 @@ def main():
             if not source:
                 return
             offset_folder = Path(source).parent
-            offset_target = None
-            offset_links._q.hide()
+            clear_result('미처리 상계 중…')
             offset_button.configure(text='상계 중…')
 
             def work():
-                from result_paths import result_path
-                from tax_invoice_offset import generate_with_counts
-                return generate_with_counts(source, result_path('세금계산서 미처리 상계'))
+                from tax_invoice_offset import prepare_offset
+                return prepare_offset(source)
 
-            def done(result):
-                nonlocal offset_target
+            def done(report):
+                nonlocal offset_report
                 offset_button.configure(text='미처리 상계')
-                offset_target, remaining, excluded = result
-                offset_links._q.setToolTip(str(offset_target))
-                offset_links._q.show()
+                results.set_results(list(report.sheets.values()), offset=True)
+                offset_report = report
+                excel_button.configure(state='normal')
+                remaining = len(report.sheets['미처리결과']['rows'])
+                excluded = len(report.sheets['상계제외']['rows'])
                 status.set(f'상계 완료 · 미처리 잔여 {remaining:,}건 · 상계 제외 {excluded:,}건 · {Path(source).name}')
-                open_offset_result('file')
 
             def failed(error):
                 offset_button.configure(text='미처리 상계')
+                results.note.set('상계할 원본 파일을 다시 선택하세요.')
                 status.set(f'미처리 상계 중단 · {error}')
 
             if export_task.run(work, done, failed, show_dialog=False):
@@ -196,29 +187,53 @@ def main():
             aligned_row.addWidget(widget,0,tk.C.Qt.AlignmentFlag.AlignVCenter)
         aligned_row.addStretch()
         folder_actions.pack(fill='x',pady=(0,8))
-        verified_workbook=None;excel_path=None
+        verified_workbook=None;offset_report=None;excel_path=None
+
+        def clear_result(message):
+            nonlocal verified_workbook, offset_report, excel_path
+            if verified_workbook is not None:
+                verified_workbook.close()
+            verified_workbook = offset_report = excel_path = None
+            excel_button.configure(state='disabled')
+            folder_link._q.hide()
+            results.clear(message)
+
         def open_excel():
-            if verified_workbook is None or busy or export_task.busy:return
+            snapshot = offset_report if offset_report is not None else verified_workbook
+            if snapshot is None or busy or export_task.busy:return
             from result_paths import result_path
-            target=excel_path or result_path('세금계산서 검증');snapshot=verified_workbook
+            feature = '세금계산서 미처리 상계' if offset_report is not None else '세금계산서 검증'
             def work():
-                if not Path(target).exists():snapshot.save(target)
+                if excel_path is not None and excel_path.is_file():
+                    return excel_path
+                target = result_path(feature)
+                snapshot.save(target)
                 return target
             def done(path):
                 nonlocal excel_path
                 excel_path=path;status.set(f'저장 완료 · {path}')
+                folder_link._q.setToolTip(str(path.parent))
+                folder_link._q.show()
                 try:open_result_file(path)
                 except (OSError,subprocess.SubprocessError) as exc:messagebox.showerror('Excel 열기',str(exc),parent=window)
-            export_task.run(work,done,lambda error:messagebox.showerror('Excel 저장',str(error),parent=window))
+            def failed(error):
+                status.set(f'Excel 저장 실패 · {error}')
+                messagebox.showerror('Excel 저장',str(error),parent=window)
+            export_task.run(work,done,failed)
+
+        def open_saved_folder(_link):
+            if excel_path is not None and not busy and not export_task.busy:
+                try:open_result_file(excel_path.parent)
+                except (OSError,subprocess.SubprocessError) as exc:status.set(f'저장 폴더 열기 실패 · {exc}')
         excel_button=ttk.Button(folder_actions,text='엑셀로 열기',command=open_excel,state='disabled')
         excel_button.pack(side='right',before=button,padx=(8,0))
         instructions = ttk.Frame(frame)
         instructions.pack(fill='x',pady=(6,8))
-        offset_links = ttk.Label(instructions, text='<a href="file">상계 결과 열기</a>　<a href="folder">저장 폴더</a>')
-        offset_links._q.setTextInteractionFlags(tk.C.Qt.TextInteractionFlag.TextBrowserInteraction)
-        offset_links._q.linkActivated.connect(open_offset_result)
-        offset_links.pack(side='left',padx=(0,12))
-        offset_links._q.hide()
+        folder_link = ttk.Label(instructions, text='<a href="folder">저장 폴더</a>')
+        folder_link._q.setTextInteractionFlags(tk.C.Qt.TextInteractionFlag.TextBrowserInteraction)
+        folder_link._q.linkActivated.connect(open_saved_folder)
+        folder_link.pack(side='left',padx=(0,12))
+        folder_link._q.hide()
         ttk.Label(instructions,text='월별 홈택스·학사 자료 각 4종을 준비하고, 학사 조회 기간을 선택 월과 맞춰 주세요.',wraplength=1000).pack(fill='x',expand=True)
         status=tk.StringVar(value='검증 결과는 화면에 표시합니다. 엑셀로 열기를 누르면 저장 후 엽니다.')
         window._work_status=status
@@ -237,18 +252,18 @@ def main():
                 window.destroy()
         window.protocol('WM_DELETE_WINDOW',close)
         def poll():
-            nonlocal busy,verified_workbook,excel_path
+            nonlocal busy,verified_workbook
             try: success, result=messages.get_nowait()
             except queue.Empty: window.after(100,poll); return
             busy=False; button.configure(state='normal'); offset_button.configure(state='normal'); status.set('검증 완료' if success else '자료 확인 필요')
             if success:
                 workbook,issue_sheets=result
-                if verified_workbook is not None:verified_workbook.close()
-                verified_workbook=workbook;excel_path=None
+                verified_workbook=workbook
                 excel_button.configure(state='normal')
                 results.set_results(issue_sheets)
                 status.set(f'검증 완료 · 차이 {sum(len(sheet["rows"]) for sheet in issue_sheets):,}건 · Excel 저장은 엑셀로 열기를 누르세요.')
             else:
+                results.note.set('검증 자료를 확인한 후 다시 실행하세요.')
                 messagebox.showerror('검증 중단',result,parent=window)
         def execute():
             nonlocal busy
@@ -259,7 +274,8 @@ def main():
                 messagebox.showerror('연도 설정 확인',str(e),parent=window)
                 return
             label=f'{year.get().strip()}_{choice.get()}'
-            busy=True; button.configure(state='disabled'); offset_button.configure(state='disabled'); excel_button.configure(state='disabled'); results.clear(); status.set('엑셀 자료를 검증하고 있습니다…')
+            clear_result('검증 중…')
+            busy=True; button.configure(state='disabled'); offset_button.configure(state='disabled'); status.set('엑셀 자료를 검증하고 있습니다…')
             def work():
                 try:
                     result=run(folder,months,label,save=False)

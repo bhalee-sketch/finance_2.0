@@ -1,5 +1,7 @@
 """첨부 TaxInvoiceFilePicker의 취소/수정 상계 규칙. 원본은 읽기만 한다."""
 from collections import defaultdict,deque
+from copy import copy
+from dataclasses import dataclass
 import re
 from decimal import Decimal,InvalidOperation,ROUND_HALF_EVEN
 from itertools import combinations
@@ -154,35 +156,77 @@ def generate_with_counts(source, target):
     source=Path(source);target=Path(target)
     if source.resolve()==target.resolve():raise ValueError('원본 파일과 다른 이름으로 저장하세요.')
     if target.suffix.lower()!='.xlsx':raise ValueError('결과는 .xlsx 파일로 저장하세요.')
+    report = prepare_offset(source)
+    return report.save(target), len(report.sheets['미처리결과']['rows']), len(report.sheets['상계제외']['rows'])
+
+
+def prepare_offset(source):
+    """Share the same matched rows between preview and optional Excel export."""
+    source = Path(source)
     rows,head,cols=load_source(source);data=rows[head+1:]
     if not data:raise ValueError('머리글 아래 원자료 행이 없습니다.')
     names=[text(v).replace(' ','') for v in rows[head]]
     context_columns=[names.index(n) for n in ('작성일자','매입/출','계산서종류') if n in names]
     contexts=[tuple(text(row[c]) for c in context_columns) if all(c<len(row) and text(row[c]) for c in context_columns) else None for row in data] if len(context_columns)==3 else None
     removed,counts=offset_rows(data,cols,contexts)
-    wb=Workbook();wb.remove(wb.active)
-    for title,chosen in [('원자료',range(len(data))),('미처리결과',[i for i in range(len(data)) if i not in removed]),('상계제외',sorted(removed))]:
-        ws=wb.create_sheet(title)
-        for row in rows[:head+1]:append_row(ws,row)
-        chosen=list(chosen)
-        for i in chosen:
-            row=list(data[i])
-            for c in cols[2:5]:
-                if c<len(row) and amount(row[c]) is not None:row[c]=amount(row[c])
-            append_row(ws,row)
-        last_data=ws.max_row
-        totals=['']*ws.max_column;totals[0]='합계'
+    for row in data:
         for c in cols[2:5]:
-            totals[c]=sum((amount(data[i][c]) for i in chosen if c<len(data[i]) and amount(data[i][c]) is not None),Decimal(0))
-        append_row(ws,totals)
+            if c < len(row):
+                parsed = amount(row[c])
+                if parsed is not None:
+                    row[c] = parsed
+    sheets = {}
+    for title, chosen in [('미처리결과', [r for i,r in enumerate(data) if i not in removed]),
+                          ('상계제외', [r for i,r in enumerate(data) if i in removed]),
+                          ('원자료', data)]:
+        totals = [''] * len(names)
+        totals[0] = '합계'
         for c in cols[2:5]:
-            for cells in ws.iter_rows(min_row=head+2,min_col=c+1,max_col=c+1):cells[0].number_format='#,##0.####;[Red]-#,##0.####;0'
+            totals[c] = sum((r[c] for r in chosen if c < len(r) and isinstance(r[c], Decimal)), Decimal(0))
+        sheets[title] = dict(name=title, headers=rows[head], rows=chosen, totals=totals, numeric=cols[2:5])
+    summary = [('항목','내용'),('원본',str(source)),('원본 행 수',len(data)),('미처리 잔여',len(data)-len(removed)),('상계 제외',len(removed)),*counts.items(),('기준','사업자번호·공백 정규화 품목별 세 금액 상계. 품목 변경 또는 양쪽 공란은 사업자·작성일·매입/출·계산서종류가 같고 유일한 수정 취소 쌍만 추가 상계. 0원 제외.'),('참고','판정 불가 행은 미처리결과에 유지됩니다. 원본 서식/매크로/수식 대신 읽은 셀 값을 저장합니다.')]
+    sheets['처리요약'] = dict(name='처리요약', headers=summary[0], rows=summary[1:], numeric=[])
+    return OffsetReport(source, rows[:head], sheets)
 
-        format_sheet(ws);ws.freeze_panes=f'A{head+2}';ws.auto_filter.ref=f'A{head+1}:{ws.cell(last_data,ws.max_column).coordinate}'
-        from copy import copy
-        for c in ws[head+1]:
-            c.font=copy(ws.cell(1,c.column).font);c.fill=copy(ws.cell(1,c.column).fill)
-    summary=wb.create_sheet('처리요약')
-    for row in [('항목','내용'),('원본',str(source)),('원본 행 수',len(data)),('미처리 잔여',len(data)-len(removed)),('상계 제외',len(removed)),*counts.items(),('기준','사업자번호·공백 정규화 품목별 세 금액 상계. 품목 변경 또는 양쪽 공란은 사업자·작성일·매입/출·계산서종류가 같고 유일한 수정 취소 쌍만 추가 상계. 0원 제외.'),('참고','판정 불가 행은 미처리결과에 유지됩니다. 원본 서식/매크로/수식 대신 읽은 셀 값을 저장합니다.')]:append_row(summary,row)
-    format_sheet(summary);wb.active=1
-    return save_atomic(wb,target), len(data)-len(removed), len(removed)
+
+@dataclass
+class OffsetReport:
+    source: Path
+    preamble: list
+    sheets: dict
+
+    def save(self, target):
+        target = Path(target)
+        if self.source.resolve() == target.resolve():
+            raise ValueError('원본 파일과 다른 이름으로 저장하세요.')
+        if target.suffix.lower() != '.xlsx':
+            raise ValueError('결과는 .xlsx 파일로 저장하세요.')
+        wb = Workbook()
+        wb.remove(wb.active)
+        head = len(self.preamble)
+        for title in ('원자료', '미처리결과', '상계제외'):
+            result = self.sheets[title]
+            ws = wb.create_sheet(title)
+            for row in self.preamble:
+                append_row(ws, row)
+            append_row(ws, result['headers'])
+            for row in result['rows']:
+                append_row(ws, row)
+            last_data = ws.max_row
+            append_row(ws, result['totals'])
+            for c in result['numeric']:
+                for cells in ws.iter_rows(min_row=head+2, min_col=c+1, max_col=c+1):
+                    cells[0].number_format = '#,##0.####;[Red]-#,##0.####;0'
+            format_sheet(ws)
+            ws.freeze_panes = f'A{head+2}'
+            ws.auto_filter.ref = f'A{head+1}:{ws.cell(last_data,ws.max_column).coordinate}'
+            for c in ws[head+1]:
+                c.font = copy(ws.cell(1,c.column).font)
+                c.fill = copy(ws.cell(1,c.column).fill)
+        summary = wb.create_sheet('처리요약')
+        append_row(summary, self.sheets['처리요약']['headers'])
+        for row in self.sheets['처리요약']['rows']:
+            append_row(summary, row)
+        format_sheet(summary)
+        wb.active = 1
+        return save_atomic(wb, target)
