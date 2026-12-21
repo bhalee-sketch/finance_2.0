@@ -131,17 +131,15 @@ class CertificateLogin:
         return report
 
     def open_certificate_dialog(self):
-        # 한 Chrome 세션에서 창 열기 버튼은 한 번만 누른다. 실패 후 재시도는
-        # 이미 열린 팝업을 다시 찾으며, 새 창을 계속 만들지 않는다.
-        if getattr(self.downloader,'certificate_dialog_requested',False) is True:return
+        # 이미 열린 창을 우선 사용한다. 사용자가 창을 닫고 다시 시도할 수도 있다.
         if self.named('하드디스크 이동식') is not None or self.named('인증서 선택창') is not None:return
         tab=self.named('공동·금융인증')
         launch=self.named('공동·금융인증서') or self.named('공동인증서 로그인')
         if tab is None and launch is None:
-            self.wait(lambda:self.named('로그인'),'로그인 메뉴').click()
-            self.wait(lambda:self.named('공동·금융인증') or self.named('공동·금융인증서'),'공동·금융인증 메뉴')
+            self.downloader.click(self.wait(lambda:self.named('로그인'),'로그인 메뉴'))
+            self.wait(lambda:self.named('공동·금융인증') or self.named('공동·금융인증서') or self.named('공동인증서 로그인'),'공동·금융인증 메뉴')
             tab=self.named('공동·금융인증')
-        if tab is not None:tab.click()
+        if tab is not None:self.downloader.click(tab)
         self.step('공동·금융인증서 버튼 및 인증서 창 확인')
         def ready():
             storage=self.named('하드디스크 이동식') or self.named('인증서 선택창')
@@ -151,7 +149,7 @@ class CertificateLogin:
         state,control=self.wait(ready,'공동·금융인증서 버튼')
         if state=='launch':
             self.downloader.certificate_dialog_requested=True
-            control.click()
+            self.downloader.click(control)
 
     def run(self,secret):
         field=None;password=None
@@ -165,7 +163,7 @@ class CertificateLogin:
                 self.step('인증서 목록 대기 · 만료일 2027-07-02')
                 certificate=self.wait(self.certificate,'지정 인증서')
             frame,row=certificate
-            self.step('지정 인증서 선택 확인');row.click()
+            self.step('지정 인증서 선택 확인');self.downloader.click(row)
             # 보안 모듈은 선택을 그림/자체 상태로만 표시하기도 한다. CSS class를
             # 필수 조건으로 삼지 않고 성공한 행 클릭과 유일한 만료일 조건을 재확인한다.
             self.check();confirmed=self.certificate()
@@ -175,14 +173,17 @@ class CertificateLogin:
             fields=[v for v in self.downloader.visible(frame.locator('input[type="password"]')) if v.is_enabled() and v.is_editable()]
             field=self.unique(fields,'인증서 비밀번호 입력')
             if field is None:raise LoginError('자동 입력 가능한 인증서 비밀번호 칸이 없습니다. 보안키패드에서 직접 입력해 주세요.')
-            self.check();password=secret.take()
+            self.step('인증서 비밀번호 입력칸 클릭');self.downloader.click(field,timeout=5000)
+            self.check()
+            if not is_hometax(frame.page.url) or not inherited_hometax_frame(frame):
+                raise LoginError('인증서 창의 홈택스 주소를 확인할 수 없습니다. 직접 로그인하세요.')
+            password=secret.take()
             if not password:raise LoginError('비밀번호를 다시 입력해 주세요.')
-            self.step('인증서 비밀번호 입력칸 클릭');field.click(timeout=5000)
             self.step('인증서 비밀번호 입력');field.fill(password,timeout=5000)
             if field.input_value(timeout=5000)!=password:raise LoginError('보안 프로그램이 비밀번호 입력을 반영하지 않았습니다. 직접 로그인해 주세요.')
             password=None
             self.step('공동인증서 로그인 확인');self.check()
-            self.wait(lambda:self.named('확인',frame),'인증서 확인 버튼',5).click(timeout=10000)
+            self.downloader.click(self.wait(lambda:self.named('확인',frame),'인증서 확인 버튼',5),timeout=10000)
             self.wait(self.logged_in,'홈택스 로그인 완료',60)
         except LoginError:raise
         except Exception:

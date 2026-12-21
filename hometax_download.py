@@ -80,24 +80,27 @@ def install_file(source,root,year,month,kind):
 
 
 class BrowserDownloader:
-    def __init__(self,context,stop=None,progress=lambda message:None,minimized=False):
-        self.minimized=minimized;self._notice_check=0
+    def __init__(self,context,stop=None,progress=lambda message:None,*,shared=False):
+        self.shared=shared;self._notice_check=0
         self.context=context;self.stop=stop;self.progress=progress;self.received=[];self.waiting=False;self.blocked=False;self.stage='시작'
         for page in context.pages:self.attach(page)
         context.on('page',self.attach)
     def attach(self,page):
-        from hometax_window import window_state,close_notices
-        if self.minimized:window_state(self.context,page,'minimized')
+        from hometax_window import close_notices
         def loaded():
-            if self.minimized:window_state(self.context,page,'minimized')
-            close_notices(page)
+            if not (self.stop and self.stop.is_set()):
+                close_notices(page)
         page.on('domcontentloaded',loaded)
         page.set_default_timeout(15000)
-        page.on('dialog',self.dialog)
-        page.on('download',lambda download:self.received.append(download) if self.waiting else None)
-    def dialog(self,dialog):
+        page.on('dialog',lambda dialog:self.dialog(dialog,page))
+        if not self.shared:
+            page.on('download',lambda download:self.received.append(download) if self.waiting else None)
+    def dialog(self,dialog,page):
         from hometax_window import notice_text
-        if masked_dialog(dialog.type,dialog.message):dialog.dismiss()
+        if not is_hometax(page.url) or (self.stop and self.stop.is_set()):
+            self.blocked=True
+            self.progress('Chrome에서 열린 창을 직접 확인하세요.')
+        elif masked_dialog(dialog.type,dialog.message):dialog.dismiss()
         elif self.waiting and not (self.stop and self.stop.is_set()) and download_dialog(dialog.type,dialog.message):
             dialog.accept()
         elif dialog.type=='alert' and notice_text(dialog.message):
@@ -109,10 +112,24 @@ class BrowserDownloader:
         if self.stop and self.stop.is_set():raise DownloadError('사용자가 중단했습니다. 완료 파일은 유지합니다.')
         if self.blocked:raise DownloadError('추가 안내창을 직접 처리한 뒤 다시 시도하세요.')
         now=time.perf_counter()
-        if now-self._notice_check>1:
+        if now-self._notice_check>0.4:
             self._notice_check=now
             from hometax_window import close_notices
-            for page in self.context.pages:close_notices(page)
+            for page in list(self.context.pages):
+                if close_notices(page):self.progress('홈택스 공지창을 닫고 계속 진행합니다.')
+    def click(self,control,timeout=15000):
+        """Wait through late notice overlays, without repeating a real submission."""
+        from playwright.sync_api import TimeoutError as PlaywrightTimeout
+        deadline=time.monotonic()+timeout/1000
+        while True:
+            self.check()
+            try:
+                control.click(trial=True,timeout=750)
+                break
+            except PlaywrightTimeout:
+                if time.monotonic()>=deadline:raise
+        self.check()
+        control.click(timeout=timeout)
     def frames(self):
         for page in self.context.pages:
             if page.is_closed() or not is_hometax(page.url):continue
@@ -135,6 +152,8 @@ class BrowserDownloader:
         if len(found)!=1:raise DownloadError('로그인 후 합계표조회 화면 하나를 열어 주세요. '+MENU)
         return found[0]
     def step(self,name):
+        self._notice_check=0
+        self.check()
         self.stage=name;self.progress(name+'…')
     def menu_control(self,name):
         matches=[]
@@ -158,7 +177,7 @@ class BrowserDownloader:
             while True:
                 self.check();control=self.menu_control(name)
                 if control is not None:
-                    control.click();break
+                    self.click(control);break
                 if time.monotonic()>=deadline:raise DownloadError(f'«{name}» 메뉴를 찾지 못했습니다. '+MENU+' 경로를 직접 열어 주세요.')
                 self.pause()
         self.step('합계표 화면 로딩 확인');deadline=time.monotonic()+15
@@ -192,7 +211,7 @@ class BrowserDownloader:
         self.step(name+' 선택')
         try:
             control,click=locate_radio(frame,name)
-            if not selected(control):click.click()
+            if not selected(control):self.click(click)
             deadline=time.monotonic()+5
             while True:
                 self.check();control,_=locate_radio(frame,name)
@@ -243,7 +262,7 @@ class BrowserDownloader:
         self.check();self.blocked=False;frame=self.navigate()
         side='매입' if kind.startswith('매입') else '매출';category='전자세금계산서' if '세금' in kind else '전자계산서'
         self.radio(frame,category);self.radio(frame,side);self.radio(frame,'월별');self.select_period(frame,year,month)
-        self.step('조회 버튼 클릭');self.control(frame,'조회').click()
+        self.step('조회 버튼 클릭');self.click(self.control(frame,'조회'))
         self.step('조회 결과 거래기간 및 명세서 조회 버튼 대기');self.ready(frame,'명세서 조회',year,month)
         self.step('조회 조건 및 거래기간 검증')
         for label in (category,side,'월별'):
@@ -251,9 +270,9 @@ class BrowserDownloader:
             except ValueError as e:raise DownloadError(str(e)) from e
             if not selected(control):raise DownloadError('조회 조건이 변경되었습니다. 다운로드를 중단합니다.')
         if not period_visible(frame.locator('body').inner_text(),year,month):raise DownloadError('조회 결과의 거래기간이 선택 연월과 일치하는지 확인할 수 없습니다.')
-        self.step('명세서 조회 버튼 클릭');self.control(frame,'명세서 조회').click()
+        self.step('명세서 조회 버튼 클릭');self.click(self.control(frame,'명세서 조회'))
         self.step('명세서 파일내려받기 버튼 대기');self.ready(frame,'파일내려받기')
-        self.step('파일내려받기 버튼 클릭');self.control(frame,'파일내려받기').click()
+        self.step('파일내려받기 버튼 클릭');self.click(self.control(frame,'파일내려받기'))
         self.step('엑셀 팝업 및 전체 건수 확인')
         popup,button=self.download_popup();body=popup.locator('body').inner_text()
         count=re.search(r'검색\s*총\s*건수\s*[:：]\s*([\d,]+)',body)
@@ -268,16 +287,21 @@ class BrowserDownloader:
         if ranges!=[total]:raise DownloadError('다운로드 범위가 전체 건수와 다릅니다. 분할 다운로드가 필요한 자료는 직접 확인하세요.')
         self.check();self.received.clear();self.waiting=True
         try:
-            self.step('엑셀 다운로드');button.click();deadline=time.monotonic()+90
-            while not self.received:
-                self.check()
-                if time.monotonic()>deadline:raise DownloadError('다운로드 대기 시간이 초과되었습니다.')
-                popup.page.wait_for_timeout(100)
-            if len(self.received)!=1:raise DownloadError('여러 다운로드가 동시에 발생했습니다. 자동화 Chrome을 직접 조작하지 마세요.')
-            download=self.received[0];suffix=Path(download.suggested_filename).suffix.lower()
-            if suffix not in ('.xls','.xlsx','.xlsm'):raise DownloadError('Excel 형식이 아닌 파일이 내려왔습니다.')
-            target=Path(staging)/f'{kind}{suffix}';download.save_as(target)
-            if download.failure():raise DownloadError('Chrome의 파일 다운로드가 실패했습니다.')
+            self.step('엑셀 다운로드')
+            if self.shared:
+                from hometax_chrome import receive_current_download
+                target=receive_current_download(self,button,staging,kind)
+            else:
+                self.click(button);deadline=time.monotonic()+90
+                while not self.received:
+                    self.check()
+                    if time.monotonic()>deadline:raise DownloadError('다운로드 대기 시간이 초과되었습니다.')
+                    self.pause()
+                if len(self.received)!=1:raise DownloadError('여러 다운로드가 동시에 발생했습니다. 자동화 Chrome을 직접 조작하지 마세요.')
+                download=self.received[0];suffix=Path(download.suggested_filename).suffix.lower()
+                if suffix not in ('.xls','.xlsx','.xlsm'):raise DownloadError('Excel 형식이 아닌 파일이 내려왔습니다.')
+                target=Path(staging)/f'{kind}{suffix}';download.save_as(target)
+                if download.failure():raise DownloadError('Chrome의 파일 다운로드가 실패했습니다.')
             self.step('다운로드 파일 양식 및 건수 검증')
             if validate_excel(target,kind)!=total:raise DownloadError('다운로드한 명세 행 수와 화면의 전체 건수가 다릅니다. 확인대기 파일을 확인하세요.')
             return target
@@ -289,8 +313,9 @@ class BrowserDownloader:
         stage=year_folder(root,year)/'홈택스확인대기'/datetime.now().strftime('%Y%m%d_%H%M%S_%f')
         stage.mkdir(parents=True,exist_ok=True)
         for kind in KINDS:
-            self.step(f'{kind} 기존 파일 확인');saved=None
+            saved=None
             try:
+                self.step(f'{kind} 기존 파일 확인')
                 self.check();existing=existing_files(folder,kind)
                 if len(existing)>1:raise DownloadError('같은 종류의 기존 파일이 여러 개입니다. 월 폴더를 정리하세요.')
                 if existing:
@@ -302,7 +327,7 @@ class BrowserDownloader:
                 # 성공한 다운로드 팝업만 닫는다. 사이트가 자동으로 닫았다면 생략.
                 for frame in self.frames():
                     if '내려받기 파일 종류 선택' in frame.locator('body').inner_text():
-                        try:self.control(frame,'취소').click()
+                        try:self.click(self.control(frame,'취소'))
                         except DownloadError:raise DownloadError('다운로드 팝업을 직접 닫고 다시 시도하세요.')
                 out.append((kind,'저장 완료',str(target)))
             except Exception as e:
