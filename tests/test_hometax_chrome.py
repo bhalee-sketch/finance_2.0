@@ -2,7 +2,11 @@ from unittest.mock import Mock
 
 import pytest
 
-from hometax_chrome import choose_hometax_tab, connect_current, receive_current_download
+import threading
+from openpyxl import Workbook
+import hometax_chrome as ht
+from hometax_desktop import ChromeScreen
+from verifier import KINDS
 from hometax_download import BrowserDownloader, DownloadError, HOME
 from hometax_login import CertificateLogin, OneTimePassword
 from hometax_window import notice_text
@@ -13,39 +17,6 @@ def page(url=HOME, parent=None):
     result.opener.return_value = parent
     result.is_closed.return_value = False
     return result
-
-
-def test_current_chrome_uses_approved_connection_and_scoped_pages():
-    chromium = Mock()
-    browser = connect_current(chromium)
-    chromium.connect_over_cdp.assert_called_once_with('remote-debugging://chrome', no_defaults=True, timeout=30000)
-    unrelated = page('https://hometax.go.kr.example.com/')
-    root = page()
-    child = page('https://www.hometax.go.kr/notice',root)
-    context = Mock(pages=[unrelated,root,child])
-    browser.contexts = [context]
-    tabs = choose_hometax_tab(browser)
-    BrowserDownloader(tabs,shared=True)
-    assert tabs.pages == [root,child]
-    unrelated.on.assert_not_called()
-    context.new_page.assert_not_called()
-    root.bring_to_front.assert_called_once()
-    child.is_closed.return_value = True
-    assert tabs.pages == [root]
-    context.pages.append(page())
-    with pytest.raises(DownloadError,match='여러 개'):
-        choose_hometax_tab(browser)
-    context.pages = [unrelated]
-    assert choose_hometax_tab(browser).root == context.new_page.return_value
-
-
-def test_denied_connection_no_fallback_or_sensitive_diagnostic():
-    chromium = Mock()
-    chromium.connect_over_cdp.side_effect = RuntimeError('private data')
-    with pytest.raises(DownloadError,match='연결') as exc:
-        connect_current(chromium)
-    assert 'private data' not in str(exc.value)
-    chromium.launch.assert_not_called()
 
 
 def test_only_recognized_public_information_can_close():
@@ -76,50 +47,165 @@ def test_logged_in_does_not_reenter_password():
     downloader.click.assert_not_called()
 
 
-def test_current_download_matches_its_own_frame_and_keeps_original(tmp_path):
-    context = Mock(pages=[page()])
-    context.new_cdp_session.return_value.send.return_value={'frameTree':{'frame':{'url':HOME,'id':'active'}}}
-    session = context.context.browser.new_browser_cdp_session.return_value
-    listeners = {}
-    session.on.side_effect = lambda name,callback:listeners.update({name:callback})
-    downloader = Mock(context=context)
-    original = tmp_path/'original.xlsx'
-    original.write_bytes(b'report')
-    def click(button):
-        for frame in ('another-tab','active'):
-            listeners['Browser.downloadWillBegin']({'frameId':frame,'guid':frame,'url':'blob:'+HOME+'example'})
-            listeners['Browser.downloadProgress']({'guid':frame,'state':'completed','filePath':str(original)})
-    downloader.click.side_effect = click
-    result = receive_current_download(downloader,Mock(),tmp_path,'매입계산서')
-    assert result != original
-    assert result.read_bytes() == original.read_bytes() == b'report'
-    session.detach.assert_called_once()
+def workbook(path, kind, period='2026.11.01 ~ 2026.11.30'):
+    wb = Workbook()
+    sheet = wb.active
+    sheet['A1'] = kind
+    sheet['A2'] = '거래기간 '+period
+    sheet['B9'], sheet['C9'], sheet['E9'] = '등록번호', '상호', '공급가액'
+    if '세금' in kind:
+        sheet['F9'], sheet['G9'] = '세액', '합계'
+    sheet.append([None, '0000000000', '테스트', None, 100, 10, 110])
+    wb.save(path)
+    wb.close()
 
 
-def test_denied_ui_connection_clears_password_and_reenables_selection(tmp_path, monkeypatch):
+class Screen:
+    def __init__(self, folder):
+        self.folder = folder
+        self.state = 'home'
+        self.actions = []
+        self.choices = {}
+        self.periods = {'년':2025,'월':1}
+        self.selected_window = False
+
+    def select_window(self):
+        self.selected_window = True
+
+    def read(self):
+        assert self.selected_window
+        return self
+
+    @property
+    def text(self):
+        if self.state == 'popup':
+            return '내려받기 파일 종류 선택 검색 총 건수 : 1'
+        return '거래기간 2026.11.01 ~ 2026.11.30'
+
+    combos = [(None, '1~1')]
+
+    def find(self, name, radio=False):
+        if radio:
+            return self.state == 'form'
+        return name in {'home':['로그아웃','나의 메뉴'], 'menu':['합계표 조회'],
+                        'form':['조회','명세서 조회'], 'data':['파일내려받기'],
+                        'popup':['엑셀','취소']}[self.state]
+
+    def click(self, name):
+        assert self.find(name)
+        self.actions.append(name)
+        if name == '엑셀':
+            kind = self.choices['side']+self.choices['type'][2:]
+            workbook(self.folder/(kind+'.xlsx'), kind)
+        self.state = {'나의 메뉴':'menu', '합계표 조회':'form', '조회':'form', '명세서 조회':'data',
+                      '파일내려받기':'popup', '엑셀':'popup', '취소':'form'}[name]
+
+    def selected(self, name):
+        return name in self.choices.values()
+
+    def radio(self, name):
+        self.choices['type' if name.startswith('전자') else 'period' if name=='월별' else 'side'] = name
+
+    def period(self, unit):
+        return None, self.periods[unit]
+
+    def choose(self, unit, number):
+        self.periods[unit] = number
+
+
+def test_signed_in_home_to_four_validated_copies(tmp_path, monkeypatch):
+    folder = tmp_path/'Downloads'
+    folder.mkdir()
+    previous = folder/'기존자료.xlsx'
+    previous.write_bytes(b'keep')
+    screen = Screen(folder)
+    monkeypatch.setattr(ht.time,'sleep',lambda seconds:None)
+    worker = ht.SignedInDownloader(screen,folder,threading.Event(),Mock())
+    root = tmp_path/'taxinvoice'
+    result = worker.run(root,2026,11)
+    assert [r[1] for r in result] == ['저장 완료']*4, result
+    assert screen.actions[:2] == ['나의 메뉴','합계표 조회']
+    assert screen.actions.count('엑셀') == 4
+    for kind in KINDS:
+        assert (root/'2026'/'11월'/f'홈택스{kind}.xlsx').read_bytes() == (folder/(kind+'.xlsx')).read_bytes()
+    assert previous.read_bytes() == b'keep'
+    result = worker.run(root,2026,11)
+    assert [r[1] for r in result] == ['기존 파일 유지']*4
+    assert screen.actions.count('엑셀') == 4
+
+
+def test_screen_rejects_untrusted_document_and_ambiguous_windows(monkeypatch):
+    screen = ChromeScreen(Mock(), Mock())
+    window = Mock(CurrentName='국세청 홈택스',CurrentIsOffscreen=False)
+    doc = window.FindFirst.return_value
+    doc.CurrentIsOffscreen = False
+    screen.value = Mock(return_value='https://hometax.go.kr.example.org/')
+    assert screen.document(window) is None
+    screen.value.return_value = 'http://hometax.go.kr/'
+    assert screen.document(window) is None
+    screen.value.return_value = HOME
+    assert screen.document(window) == doc
+    monkeypatch.setattr('hometax_desktop.chrome_process', lambda pid:True)
+    windows = screen.api.GetRootElement.return_value.FindAll.return_value
+    windows.Length = 2
+    windows.GetElement.return_value = window
+    with pytest.raises(DownloadError,match='여러 개'):
+        screen.select_window()
+
+
+def test_signed_in_rejects_missing_login_or_cancellation(tmp_path,monkeypatch):
+    stop = threading.Event()
+    screen = Screen(tmp_path)
+    screen.state = 'menu'
+    worker = ht.SignedInDownloader(screen,tmp_path,stop,Mock())
+    monkeypatch.setattr(ht.time,'monotonic',Mock(side_effect=[0,30]))
+    with pytest.raises(DownloadError,match='로그인'):
+        worker.navigate()
+    stop.set()
+    with pytest.raises(DownloadError,match='중단'):
+        worker.navigate()
+    assert not screen.actions
+
+
+def test_ambiguous_files_wrong_side_period_count_and_partial_range(tmp_path):
+    first = tmp_path/'report.xlsx'
+    workbook(first,'매입세금계산서')
+    with pytest.raises(DownloadError,match='매입·매출'):
+        ht.verify_report(first,first.stem,'매출세금계산서',1,2026,11)
+    with pytest.raises(DownloadError,match='거래기간'):
+        ht.verify_report(first,first.stem,'매입세금계산서',1,2026,10)
+    with pytest.raises(DownloadError,match='행 수'):
+        ht.verify_report(first,first.stem,'매입세금계산서',2,2026,11)
+    (tmp_path/'other.xls').touch()
+    with pytest.raises(DownloadError,match='여러 개'):
+        ht.receive(tmp_path,set(),tmp_path,'매입세금계산서',Mock())
+    with pytest.raises(DownloadError,match='범위'):
+        ht.popup_total(Mock(text='검색 총 건수 : 1,010',combos=[(None,'1~1,000')]))
+
+
+def test_ui_separate_button_does_not_request_password_or_launch(tmp_path, monkeypatch):
     import time
     import qt_ui as q
     import hometax_ui
-    secret = OneTimePassword('test-only')
-    monkeypatch.setattr(hometax_ui, 'ask_certificate_password', lambda parent:secret)
-    denied = Mock(side_effect=DownloadError('Chrome 연결 거부'))
-    monkeypatch.setattr(hometax_ui, 'connect_current', denied)
+    password = Mock()
+    run = Mock(side_effect=DownloadError('로그인 확인'))
+    monkeypatch.setattr(hometax_ui, 'ask_certificate_password', password)
+    monkeypatch.setattr(hometax_ui, 'download_signed_in', run)
+    monkeypatch.setattr(hometax_ui, 'downloads_folder', lambda:tmp_path)
     root = q.Tk()
     try:
         hometax_ui.open_hometax(root,tmp_path,'2026',11,lambda w,x,y:w.geometry(f'{x}x{y}'),Mock())
         window = next(w for w in root.children.values() if isinstance(w,q.Toplevel))
-        mode = window._q.findChild(q.W.QCheckBox)
-        assert mode.isChecked()
-        login = next(b for b in window._q.findChildren(q.W.QPushButton) if b.text()=='로그인 · 4종 받기')
-        login.click()
-        deadline = time.monotonic()+10
-        while time.monotonic()<deadline and not mode.isEnabled():
+        assert not window._q.findChildren(q.W.QCheckBox)
+        buttons = {b.text():b for b in window._q.findChildren(q.W.QPushButton)}
+        signed = buttons['로그인된 홈택스에서 4종 받기']
+        signed.click()
+        deadline = time.monotonic()+5
+        while time.monotonic()<deadline and not signed.isEnabled():
             q.application().processEvents()
             time.sleep(.01)
-        denied.assert_called_once()
-        assert login.isEnabled() and mode.isEnabled()
-        assert secret.take()==''
-        mode.click()
-        assert any(b.text()=='Chrome 열기 · 직접 로그인' for b in window._q.findChildren(q.W.QPushButton))
+        assert run.call_args.args[:4] == (tmp_path,2026,11,tmp_path)
+        password.assert_not_called()
+        assert signed.isEnabled() and buttons['Chrome 열기 · 직접 로그인'].isEnabled()
     finally:
         root.destroy()

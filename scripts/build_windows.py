@@ -48,8 +48,12 @@ def build(version, output):
         '--add-data', f'{ROOT / "templates"};templates',
         '--add-data', f'{assets / "data"};data',
         '--add-data', f'{ROOT / "scripts" / "inspect_school.ps1"};scripts',
+        '--collect-submodules', 'comtypes.tools', '--hidden-import', 'comtypes.gen',
+        '--hidden-import', 'comtypes.persist', '--hidden-import', 'comtypes.stream',
         '--collect-data', 'playwright', '--hidden-import', 'greenlet',
     ])
+    subprocess.run([str(output/'frozen'/'WorkSpaceApp'/'WorkSpaceApp.exe'), '--check-hometax-uia'],
+                   check=True, timeout=60)
     freeze('installed_launcher.py', 'WorkSpace', ['--onefile'])
     installer = output/'installer'
     installed = installer/'versions'/version

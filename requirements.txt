@@ -5,3 +5,4 @@ PySide6-Essentials==6.10.2
 playwright==1.66.1
 Pillow==13.0.0
 Send2Trash==1.8.3
+comtypes==1.4.13

@@ -34,7 +34,7 @@ def download_dialog(kind,message):
 def period_visible(text,year,month):
     day=calendar.monthrange(int(year),int(month))[1]
     def date(d):return rf'{int(year)}\s*[-./년]\s*0?{int(month)}\s*[-./월]\s*0?{d}(?:일)?'
-    return bool(re.search(r'거래기간\s*'+date(1)+r'\s*[~～]\s*'+date(day)+r'(?!\d)',text))
+    return bool(re.search(r'거래기간\s*[:：]?\s*'+date(1)+r'\s*[~～]\s*'+date(day)+r'(?!\d)',text))
 
 
 def existing_files(folder,kind):
@@ -79,10 +79,58 @@ def install_file(source,root,year,month,kind):
     return target
 
 
-class BrowserDownloader:
-    def __init__(self,context,stop=None,progress=lambda message:None,*,shared=False):
-        self.shared=shared;self._notice_check=0
-        self.context=context;self.stop=stop;self.progress=progress;self.received=[];self.waiting=False;self.blocked=False;self.stage='시작'
+class DownloadBatch:
+    def __init__(self,stop,progress):
+        self.stop=stop;self.progress=progress;self.stage='시작'
+    def check(self):
+        if self.stop and self.stop.is_set():raise DownloadError('사용자가 중단했습니다. 완료 파일은 유지합니다.')
+    def save_diagnostic(self,folder,error):
+        return None
+    def step(self,name):
+        self.check()
+        self.stage=name;self.progress(name+'…')
+    def failure_message(self,error):
+        if isinstance(error,DownloadError):reason=str(error)
+        elif type(error).__name__=='TimeoutError':reason='화면 응답 대기 시간이 초과되었습니다.'
+        elif isinstance(error,OSError):reason='파일 저장 또는 읽기에 실패했습니다. 저장 폴더 권한과 파일 사용 여부를 확인하세요.'
+        else:reason='화면 제어 또는 파일 검증에 실패했습니다.'
+        # 브라우저 예외 원문에는 페이지 데이터가 포함될 수 있어 출력하지 않는다.
+        return f'[{self.stage}] {reason} ({type(error).__name__})'
+    def run(self,root,year,month):
+        folder=year_folder(root,year)/f'{int(month)}월';out=[]
+        if not 1<=int(month)<=12:raise DownloadError('월을 1~12 사이로 선택하세요.')
+        stage=year_folder(root,year)/'홈택스확인대기'/datetime.now().strftime('%Y%m%d_%H%M%S_%f')
+        stage.mkdir(parents=True,exist_ok=True)
+        for kind in KINDS:
+            saved=None
+            try:
+                self.step(f'{kind} 기존 파일 확인')
+                self.check();existing=existing_files(folder,kind)
+                if len(existing)>1:raise DownloadError('같은 종류의 기존 파일이 여러 개입니다. 월 폴더를 정리하세요.')
+                if existing:
+                    validate_excel(existing[0],kind);out.append((kind,'기존 파일 유지',str(existing[0])));continue
+                source=self.download_one(year,month,kind,stage)
+                self.step('검증 파일 월 폴더 저장')
+                target=install_file(source,root,year,month,kind);source.unlink();saved=target
+                self.step('완료된 다운로드 팝업 닫기')
+                self.close_download_popup()
+                out.append((kind,'저장 완료',str(target)))
+            except Exception as e:
+                message=self.failure_message(e)
+                diagnostic=self.save_diagnostic(stage,e)
+                if diagnostic:message+=f" / 진단: {diagnostic}"
+                out.append((kind,'저장 완료·중단' if saved else '중단',(str(saved)+' / ' if saved else '')+message));break
+        attempted={r[0] for r in out}
+        out.extend((k,'미실행','앞 단계 확인 후 다시 시도하세요.') for k in KINDS if k not in attempted)
+        if not any(stage.iterdir()):stage.rmdir()
+        return out
+
+
+class BrowserDownloader(DownloadBatch):
+    def __init__(self,context,stop=None,progress=lambda message:None):
+        super().__init__(stop,progress)
+        self._notice_check=0
+        self.context=context;self.received=[];self.waiting=False;self.blocked=False
         for page in context.pages:self.attach(page)
         context.on('page',self.attach)
     def attach(self,page):
@@ -93,8 +141,7 @@ class BrowserDownloader:
         page.on('domcontentloaded',loaded)
         page.set_default_timeout(15000)
         page.on('dialog',lambda dialog:self.dialog(dialog,page))
-        if not self.shared:
-            page.on('download',lambda download:self.received.append(download) if self.waiting else None)
+        page.on('download',lambda download:self.received.append(download) if self.waiting else None)
     def dialog(self,dialog,page):
         from hometax_window import notice_text
         if not is_hometax(page.url) or (self.stop and self.stop.is_set()):
@@ -108,8 +155,11 @@ class BrowserDownloader:
         else:
             self.blocked=True
             self.progress('추가 안내창이 나왔습니다. Chrome에서 직접 확인해 주세요. 자동으로 확인/취소하지 않습니다.')
+    def step(self,name):
+        self._notice_check=0
+        super().step(name)
     def check(self):
-        if self.stop and self.stop.is_set():raise DownloadError('사용자가 중단했습니다. 완료 파일은 유지합니다.')
+        super().check()
         if self.blocked:raise DownloadError('추가 안내창을 직접 처리한 뒤 다시 시도하세요.')
         now=time.perf_counter()
         if now-self._notice_check>0.4:
@@ -151,10 +201,6 @@ class BrowserDownloader:
             if '합계표' in frame.locator('body').inner_text():found.append(frame)
         if len(found)!=1:raise DownloadError('로그인 후 합계표조회 화면 하나를 열어 주세요. '+MENU)
         return found[0]
-    def step(self,name):
-        self._notice_check=0
-        self.check()
-        self.stage=name;self.progress(name+'…')
     def menu_control(self,name):
         matches=[]
         for frame in self.frames():
@@ -187,13 +233,6 @@ class BrowserDownloader:
             except DownloadError:
                 if time.monotonic()>=deadline:raise
             self.pause()
-    def failure_message(self,error):
-        if isinstance(error,DownloadError):reason=str(error)
-        elif type(error).__name__=='TimeoutError':reason='화면 응답 대기 시간이 초과되었습니다.'
-        elif isinstance(error,OSError):reason='파일 저장 또는 읽기에 실패했습니다. 저장 폴더 권한과 파일 사용 여부를 확인하세요.'
-        else:reason='화면 제어 또는 파일 검증에 실패했습니다.'
-        # 브라우저 예외 원문에는 페이지 데이터가 포함될 수 있어 출력하지 않는다.
-        return f'[{self.stage}] {reason} ({type(error).__name__})'
     def save_diagnostic(self,folder,error):
         """화면 본문·입력값·URL·인증정보 없이 알려진 항목의 탐색 결과만 저장."""
         report={'stage':self.stage,'error_type':type(error).__name__,'frames':[]}
@@ -288,54 +327,23 @@ class BrowserDownloader:
         self.check();self.received.clear();self.waiting=True
         try:
             self.step('엑셀 다운로드')
-            if self.shared:
-                from hometax_chrome import receive_current_download
-                target=receive_current_download(self,button,staging,kind)
-            else:
-                self.click(button);deadline=time.monotonic()+90
-                while not self.received:
-                    self.check()
-                    if time.monotonic()>deadline:raise DownloadError('다운로드 대기 시간이 초과되었습니다.')
-                    self.pause()
-                if len(self.received)!=1:raise DownloadError('여러 다운로드가 동시에 발생했습니다. 자동화 Chrome을 직접 조작하지 마세요.')
-                download=self.received[0];suffix=Path(download.suggested_filename).suffix.lower()
-                if suffix not in ('.xls','.xlsx','.xlsm'):raise DownloadError('Excel 형식이 아닌 파일이 내려왔습니다.')
-                target=Path(staging)/f'{kind}{suffix}';download.save_as(target)
-                if download.failure():raise DownloadError('Chrome의 파일 다운로드가 실패했습니다.')
+            self.click(button);deadline=time.monotonic()+90
+            while not self.received:
+                self.check()
+                if time.monotonic()>deadline:raise DownloadError('다운로드 대기 시간이 초과되었습니다.')
+                self.pause()
+            if len(self.received)!=1:raise DownloadError('여러 다운로드가 동시에 발생했습니다. 자동화 Chrome을 직접 조작하지 마세요.')
+            download=self.received[0];suffix=Path(download.suggested_filename).suffix.lower()
+            if suffix not in ('.xls','.xlsx','.xlsm'):raise DownloadError('Excel 형식이 아닌 파일이 내려왔습니다.')
+            target=Path(staging)/f'{kind}{suffix}';download.save_as(target)
+            if download.failure():raise DownloadError('Chrome의 파일 다운로드가 실패했습니다.')
             self.step('다운로드 파일 양식 및 건수 검증')
             if validate_excel(target,kind)!=total:raise DownloadError('다운로드한 명세 행 수와 화면의 전체 건수가 다릅니다. 확인대기 파일을 확인하세요.')
             return target
         finally:self.waiting=False
-    def run(self,root,year,month):
-        self.blocked=False
-        folder=year_folder(root,year)/f'{int(month)}월';out=[]
-        if not 1<=int(month)<=12:raise DownloadError('월을 1~12 사이로 선택하세요.')
-        stage=year_folder(root,year)/'홈택스확인대기'/datetime.now().strftime('%Y%m%d_%H%M%S_%f')
-        stage.mkdir(parents=True,exist_ok=True)
-        for kind in KINDS:
-            saved=None
-            try:
-                self.step(f'{kind} 기존 파일 확인')
-                self.check();existing=existing_files(folder,kind)
-                if len(existing)>1:raise DownloadError('같은 종류의 기존 파일이 여러 개입니다. 월 폴더를 정리하세요.')
-                if existing:
-                    validate_excel(existing[0],kind);out.append((kind,'기존 파일 유지',str(existing[0])));continue
-                source=self.download_one(year,month,kind,stage)
-                self.step('검증 파일 월 폴더 저장')
-                target=install_file(source,root,year,month,kind);source.unlink();saved=target
-                self.step('완료된 다운로드 팝업 닫기')
-                # 성공한 다운로드 팝업만 닫는다. 사이트가 자동으로 닫았다면 생략.
-                for frame in self.frames():
-                    if '내려받기 파일 종류 선택' in frame.locator('body').inner_text():
-                        try:self.click(self.control(frame,'취소'))
-                        except DownloadError:raise DownloadError('다운로드 팝업을 직접 닫고 다시 시도하세요.')
-                out.append((kind,'저장 완료',str(target)))
-            except Exception as e:
-                message=self.failure_message(e)
-                diagnostic=self.save_diagnostic(stage,e)
-                if diagnostic:message+=f" / 진단: {diagnostic}"
-                out.append((kind,'저장 완료·중단' if saved else '중단',(str(saved)+' / ' if saved else '')+message));break
-        attempted={r[0] for r in out}
-        out.extend((k,'미실행','앞 단계 확인 후 다시 시도하세요.') for k in KINDS if k not in attempted)
-        if not any(stage.iterdir()):stage.rmdir()
-        return out
+    def close_download_popup(self):
+        # 성공한 다운로드 팝업만 닫는다. 사이트가 자동으로 닫았다면 생략.
+        for frame in self.frames():
+            if '내려받기 파일 종류 선택' in frame.locator('body').inner_text():
+                try:self.click(self.control(frame,'취소'))
+                except DownloadError:raise DownloadError('다운로드 팝업을 직접 닫고 다시 시도하세요.')

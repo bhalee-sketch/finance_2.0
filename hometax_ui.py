@@ -5,10 +5,10 @@ from datetime import datetime
 import threading
 from pathlib import Path
 import qt_ui as tk
-from qt_ui import ttk,messagebox
+from qt_ui import ttk,messagebox,filedialog
 from hometax_login import CertificateLogin,LoginError,OneTimePassword,OWNER,EXPIRY
-from hometax_download import HOME,MENU,BrowserDownloader,DownloadError
-from hometax_chrome import choose_hometax_tab,connect_current
+from hometax_download import HOME,BrowserDownloader,DownloadError
+from hometax_chrome import downloads_folder,download_signed_in
 from hometax_window import successful_downloads
 from verifier import KINDS,year_folder
 from ui_theme import dark_titlebar
@@ -52,11 +52,8 @@ def open_hometax(parent,root_path,initial_year,initial_month,center,open_file):
     window.minsize(860,620);center(window,1000,720)
     body=ttk.Frame(window,padding=18);body.pack(fill='both',expand=True)
     ttk.Label(body,text='홈택스 자료 내려받기',style='Section.TLabel').pack(anchor='w')
-    shared=tk.BooleanVar(value=True)
-    mode=ttk.Checkbutton(body,text='현재 열린 Chrome 사용',variable=shared)
-    mode.pack(anchor='w',pady=(6,4))
-    guidance=tk.StringVar()
-    ttk.Label(body,textvariable=guidance,style='Muted.TLabel',wraplength=800).pack(fill='x',pady=(0,6))
+    ttk.Label(body,text='별도 Chrome 창에서 로그인하거나, 이미 로그인한 홈택스 첫 화면에서 바로 받을 수 있습니다.',
+              style='Muted.TLabel',wraplength=800).pack(fill='x',pady=(5,0))
     ttk.Label(body,text=f'지정 인증서: 만료일 {EXPIRY} (소유자명 무관 · 일치하는 1개만 선택)',style='Accent.TLabel').pack(anchor='w',pady=(5,0))
     bar=ttk.Frame(body);bar.pack(fill='x',pady=12)
     year=tk.StringVar(value=str(initial_year));month=tk.StringVar(value=str(initial_month))
@@ -68,11 +65,15 @@ def open_hometax(parent,root_path,initial_year,initial_month,center,open_file):
         except ValueError:target.set('연도와 월을 확인하세요.')
     year.trace_add('write',preview);month.trace_add('write',preview);preview()
     buttons=ttk.Frame(body);buttons.pack(fill='x',pady=12)
+    signed=ttk.Frame(body);signed.pack(fill='x',pady=(0,6))
+    chrome_folder=tk.StringVar(value=str(downloads_folder()))
+    ttk.Label(body,text='Chrome에서 홈택스 첫 화면과 대상 사업자를 확인하세요. 원본은 Chrome 다운로드 폴더에 남습니다.',
+              style='Muted.TLabel',wraplength=800).pack(fill='x',pady=(0,8))
     tree=ttk.Treeview(body,columns=('kind','state','info'),show='headings',height=5)
     for key,label,width in [('kind','자료 종류',150),('state','진행',125),('info','저장 파일 / 확인사항',500)]:tree.heading(key,text=label);tree.column(key,width=width,anchor='w')
     tree.pack(fill='both',expand=True)
     for kind in KINDS:tree.insert('','end',iid=kind,values=(kind,'대기',''))
-    status=tk.StringVar(value='대상 사업자를 확인하세요. 공지창은 자동으로 닫고 인증·보안 안내는 직접 확인할 수 있도록 남깁니다.')
+    status=tk.StringVar(value='인증·보안 안내가 나타나면 Chrome에서 직접 확인하세요. 작업 중에는 홈택스 탭을 유지해 주세요.')
     ttk.Label(body,textvariable=status,wraplength=800,style='Muted.TLabel').pack(fill='x',pady=10)
     commands=queue.Queue();messages=queue.Queue();stop=threading.Event();worker=None;busy=False;ready=False;closing=False;auto_pending=False
     def send(kind,value=None):messages.put((kind,value))
@@ -84,26 +85,18 @@ def open_hometax(parent,root_path,initial_year,initial_month,center,open_file):
                 if command=='login_download':args[2].clear()
                 if command in ('login_download','download'):removed=True
             except queue.Empty:return removed
-    def work(use_current):
+    def work():
         try:
             from playwright.sync_api import sync_playwright
             with sync_playwright() as playwright:
-                if use_current:
-                    send('progress','Chrome에서 연결 요청을 허용해 주세요. 최대 30초 동안 기다립니다.')
-                    browser=connect_current(playwright.chromium)
-                else:
-                    try:browser=playwright.chromium.launch(channel='chrome',headless=False)
-                    except Exception:
-                        send('error','Chrome을 열지 못했습니다. Chrome 설치 여부를 확인하세요.');return
+                try:browser=playwright.chromium.launch(channel='chrome',headless=False)
+                except Exception:
+                    send('error','Chrome을 열지 못했습니다. Chrome 설치 여부를 확인하세요.');return
                 try:
                     if stop.is_set():return
-                    if use_current:
-                        context=choose_hometax_tab(browser)
-                        page=context.root
-                    else:
-                        context=browser.new_context(accept_downloads=True)
-                        page=context.new_page()
-                    downloader=BrowserDownloader(context,stop,lambda value:send('progress',value),shared=use_current)
+                    context=browser.new_context(accept_downloads=True)
+                    page=context.new_page()
+                    downloader=BrowserDownloader(context,stop,lambda value:send('progress',value))
                     if page.url=='about:blank':
                         try:page.goto(HOME,wait_until='domcontentloaded',timeout=60000)
                         except Exception:send('progress','Chrome에서 홈택스 접속 상태를 확인하세요.')
@@ -147,20 +140,19 @@ def open_hometax(parent,root_path,initial_year,initial_month,center,open_file):
                             if secret is not None:secret.clear()
                             secret=None
                 finally:
-                    # Playwright disconnects a CDP client here. Never close a shared tab/context.
                     browser.close()
         except DownloadError as exc:send('error',str(exc))
         except ImportError:send('error','필수 구성요소가 없습니다. 프로그램을 다시 설치해 주세요.')
-        except Exception:send('error','Chrome 연결이 종료되었습니다. 다시 연결해 주세요.')
+        except Exception:send('error','별도 Chrome 창을 다시 열어 주세요.')
         finally:
             clear_commands();send('closed')
 
     def launch(request=None):
         nonlocal worker,busy
         clear_commands()
-        stop.clear();busy=True;status.set('Chrome에 연결하고 있습니다…');update_buttons()
+        stop.clear();busy=True;status.set('별도 Chrome 창을 열고 있습니다…');update_buttons()
         if request is not None:commands.put(request)
-        worker=threading.Thread(target=work,args=(shared.get(),),daemon=True);worker.start()
+        worker=threading.Thread(target=work,daemon=True);worker.start()
     def download():
         nonlocal busy
         try:
@@ -196,7 +188,8 @@ def open_hometax(parent,root_path,initial_year,initial_month,center,open_file):
         if removed and ready:busy=False
         update_buttons();status.set('현재 단계가 끝나면 중단합니다. 이미 저장한 파일은 유지됩니다.')
     def update_buttons():
-        mode.configure(state='disabled' if closing or busy or ready else 'normal')
+        for widget in (signed_button,folder_button):
+            widget.configure(state='disabled' if closing or busy or ready else 'normal')
         if closing:
             for widget in (auto_button,launch_button,download_button,cancel_button,year_input,month_input):widget.configure(state='disabled')
             return
@@ -208,16 +201,35 @@ def open_hometax(parent,root_path,initial_year,initial_month,center,open_file):
     launch_button=ttk.Button(buttons,text='Chrome 열기 · 직접 로그인',command=launch);launch_button.pack(side='left',padx=(0,7))
     download_button=ttk.Button(buttons,text='로그인 완료 · 4종 받기',command=download,state='disabled');download_button.pack(side='left',padx=7)
     cancel_button=ttk.Button(buttons,text='중단',command=cancel,state='disabled');cancel_button.pack(side='left',padx=7)
-    def mode_changed(*_):
-        if shared.get():
-            launch_button.configure(text='현재 Chrome 연결')
-            guidance.set('Chrome에서 chrome://inspect/#remote-debugging 을 열어 원격 디버깅을 켜고 연결 요청을 허용하세요.\n'
-                         '홈택스 탭 하나만 남기고 사업자를 확인하세요. Chrome에도 원본이 남습니다. 작업 후 원격 디버깅을 꺼 주세요.')
-        else:
-            launch_button.configure(text='Chrome 열기 · 직접 로그인')
-            guidance.set('별도 Chrome 창에서 로그인합니다. 자동 입력이 어려우면 직접 로그인한 뒤 4종 받기를 누르세요.\n'+MENU)
-    shared.trace_add('write',mode_changed)
-    mode_changed()
+    def choose_downloads():
+        folder=filedialog.askdirectory(parent=window,title='Chrome 다운로드 폴더 선택',initialdir=chrome_folder.get())
+        if folder:chrome_folder.set(str(folder))
+
+    def signed_download():
+        nonlocal busy,worker
+        if busy or ready or closing:return
+        try:
+            year_folder(root_path,year.get());y,m=int(year.get()),int(month.get())
+            if not 1<=m<=12:raise ValueError('월을 1~12 사이로 선택하세요.')
+        except ValueError as e:messagebox.showerror('조회 조건',str(e),parent=window);return
+        folder=Path(chrome_folder.get())
+        def run_signed():
+            try:
+                result=download_signed_in(root_path,y,m,folder,stop,lambda value:send('progress',value))
+                send('done',result)
+            except DownloadError as exc:send('error',str(exc))
+            except Exception:send('error','홈택스 화면을 확인할 수 없습니다. Windows 화면 접근 권한과 다운로드 폴더를 확인하세요.')
+            finally:send('closed')
+        for kind in KINDS:tree.item(kind,values=(kind,'대기',''))
+        stop.clear();busy=True;update_buttons()
+        status.set('로그인된 홈택스 화면을 확인합니다. 탭을 변경하거나 다른 파일을 내려받지 마세요.')
+        worker=threading.Thread(target=run_signed,daemon=True);worker.start()
+
+    signed_button=ttk.Button(signed,text='로그인된 홈택스에서 4종 받기',command=signed_download)
+    signed_button.pack(side='left',padx=(0,7))
+    folder_button=ttk.Button(signed,text='Chrome 다운로드 폴더 선택',command=choose_downloads)
+    folder_button.pack(side='left',padx=(0,7))
+    ttk.Entry(signed,textvariable=chrome_folder,state='readonly').pack(side='left',fill='x',expand=True)
     def open_folder():
         try:
             folder=year_folder(root_path,year.get())/f'{int(month.get())}월';folder.mkdir(parents=True,exist_ok=True);open_file(folder)
@@ -225,7 +237,7 @@ def open_hometax(parent,root_path,initial_year,initial_month,center,open_file):
     ttk.Button(buttons,text='월 폴더 열기',command=open_folder).pack(side='right')
     def close():
         nonlocal closing
-        if worker and worker.is_alive():closing=True;stop.set();clear_commands();commands.put(('close',None));status.set('Chrome 연결을 정리하고 있습니다…');return
+        if worker and worker.is_alive():closing=True;stop.set();clear_commands();commands.put(('close',None));status.set('작업을 종료하고 있습니다…');return
         window.destroy()
     def poll():
         nonlocal busy,ready,closing,auto_pending
@@ -240,7 +252,10 @@ def open_hometax(parent,root_path,initial_year,initial_month,center,open_file):
                     busy=successful_downloads(value);auto_pending=False
                     for item in value:tree.item(item[0],values=item)
                     complete=sum(row[1] in ('저장 완료','기존 파일 유지') for row in value)
-                    status.set(f'{complete}/4종 준비됨. 중단 항목은 Chrome 및 연도 폴더의 홈택스확인대기를 확인한 뒤 다시 시도하세요.' if complete<4 else ('4종 준비 완료 · Chrome은 열어 두었습니다. 원격 디버깅을 꺼도 됩니다.' if shared.get() else '4종 준비 완료 · 세금계산서 검증을 실행할 수 있습니다.'))
+                    status.set(f'{complete}/4종 준비됨. 중단 항목은 Chrome 및 연도 폴더의 홈택스확인대기를 확인한 뒤 다시 시도하세요.' if complete<4 else '4종 준비 완료 · 세금계산서 검증을 실행할 수 있습니다.')
+                    if complete<4:
+                        issue=next((row[2] for row in value if '중단' in row[1]),'')
+                        if issue:status.set(f'{complete}/4종 준비됨. {issue}')
                 elif kind=='error':busy=False;auto_pending=False;status.set(value)
                 elif kind=='closed':
                     clear_commands()

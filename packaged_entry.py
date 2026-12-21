@@ -37,6 +37,12 @@ def redirect_to_active(root):
 
 
 def main():
+    if sys.argv[1:] == ['--check-hometax-uia']:
+        from hometax_desktop import desktop
+        with desktop() as screen:
+            if not screen.api.GetRootElement():
+                raise RuntimeError('Windows UI Automation unavailable')
+        return
     from taskbar_identity import set_taskbar_identity
     set_taskbar_identity()
     from installed_launcher import single_instance
