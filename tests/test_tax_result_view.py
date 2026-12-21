@@ -76,8 +76,11 @@ class TaxResultTests(unittest.TestCase):
             finally:result.close()
 
     def test_offset_picks_file_directly_and_opens_remaining_rows(self):
+        from datetime import date
         with tempfile.TemporaryDirectory() as folder, ExitStack() as stack:
             folder = Path(folder)
+            month = folder / 'settings' / 'taxinvoice' / str(date.today().year) / '1월'
+            month.mkdir(parents=True)
             source = folder / '미처리.xlsx'
             book = Workbook()
             sheet = book.active
@@ -94,7 +97,7 @@ class TaxResultTests(unittest.TestCase):
             opener = stack.enter_context(patch.object(app, 'open_result_file'))
             errors = stack.enter_context(patch.object(q.messagebox, 'showerror'))
             picker = stack.enter_context(patch.object(q.filedialog, 'askopenfilename',
-                side_effect=['', str(folder / 'missing.xlsx'), str(source)]))
+                side_effect=['', str(folder / 'missing.xlsx'), str(source), '']))
             app.main()
             root = q._default_root
             stack.callback(root.destroy)
@@ -103,6 +106,9 @@ class TaxResultTests(unittest.TestCase):
             window = workspace.tabs['g2c0']
             q.application().processEvents()
             offset = next(b for b in window._q.findChildren(q.W.QPushButton) if b.text() == '미처리 상계')
+            links = next(label for label in window._q.findChildren(q.W.QLabel) if '상계 결과 열기' in label.text())
+            self.assertFalse(links.isVisible())
+            loading = stack.enter_context(patch('background_read.LoadingIndicator'))
 
             def wait_for_task():
                 deadline = time.monotonic() + 5
@@ -116,19 +122,33 @@ class TaxResultTests(unittest.TestCase):
             offset.click()
             picker.assert_called_once()
             self.assertIs(picker.call_args.kwargs['parent'], window)
+            self.assertEqual(Path(picker.call_args.kwargs['initialdir']), month)
             self.assertEqual(previous, window._work_status.get())
             offset.click()
             wait_for_task()
-            errors.assert_called_once()
+            errors.assert_not_called()
+            self.assertIn('미처리 상계 중단', window._work_status.get())
+            self.assertEqual(offset.text(), '미처리 상계')
             opener.assert_not_called()
             offset.click()
+            self.assertFalse(offset.isEnabled())
+            self.assertIn('미처리 상계 중', window._work_status.get())
+            self.assertEqual(Path(picker.call_args.kwargs['initialdir']), folder)
             wait_for_task()
+            loading.assert_not_called()
             self.assertEqual(picker.call_count, 3)
             opener.assert_called_once()
             self.assertIn('미처리 잔여 1건 · 상계 제외 2건', window._work_status.get())
             self.assertEqual(original, source.read_bytes())
             target = Path(opener.call_args.args[0])
             self.assertEqual(target.parent, folder / '검증결과')
+            self.assertTrue(links.isVisible())
+            self.assertEqual(links.toolTip(), str(target))
+            offset.click()
+            self.assertTrue(links.isVisible())
+            links.linkActivated.emit('file')
+            links.linkActivated.emit('folder')
+            self.assertEqual([call.args[0] for call in opener.call_args_list], [target, target, target.parent])
             result = load_workbook(target, read_only=True)
             try:
                 self.assertEqual(result.active.title, '미처리결과')

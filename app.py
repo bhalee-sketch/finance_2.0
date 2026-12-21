@@ -95,14 +95,33 @@ def main():
                 messagebox.showinfo('연도 폴더 준비 완료',f'{folder}\n1월~12월 폴더가 준비되었습니다. 기존 파일은 유지됩니다.',parent=window)
             except (ValueError,OSError) as e:
                 messagebox.showerror('폴더 생성 실패',str(e),parent=window)
+        offset_folder = None
+        offset_target = None
+
+        def open_offset_result(link):
+            if offset_target is None or busy or export_task.busy:
+                return
+            try:
+                open_result_file(offset_target.parent if link == 'folder' else offset_target)
+            except (OSError, subprocess.SubprocessError) as exc:
+                status.set(f'상계 결과 열기 실패 · {offset_target} · {exc}')
+
         def open_offset():
+            nonlocal offset_folder, offset_target
             if busy or export_task.busy:
                 return
+            base = Path(path.get()) / year.get()
+            initial = next((p for p in (offset_folder, base / choice.get(), base, base.parent)
+                            if p is not None and p.is_dir()), desktop())
             source = filedialog.askopenfilename(
-                parent=window, initialdir=path.get(), title='상계할 원본 Excel 선택',
+                parent=window, initialdir=str(initial), title='미처리 상계 · 원본 Excel 선택',
                 filetypes=[('Excel', '*.xls *.xlsx *.xlsm')])
             if not source:
                 return
+            offset_folder = Path(source).parent
+            offset_target = None
+            offset_links._q.hide()
+            offset_button.configure(text='상계 중…')
 
             def work():
                 from result_paths import result_path
@@ -110,18 +129,20 @@ def main():
                 return generate_with_counts(source, result_path('세금계산서 미처리 상계'))
 
             def done(result):
-                target, remaining, excluded = result
-                status.set(f'상계 완료 · 미처리 잔여 {remaining:,}건 · 상계 제외 {excluded:,}건 · {target}')
-                try:
-                    open_result_file(target)
-                except (OSError, subprocess.SubprocessError) as exc:
-                    messagebox.showwarning('상계 결과 저장 완료 · 열기 실패', f'{target}\n{exc}', parent=window)
+                nonlocal offset_target
+                offset_button.configure(text='미처리 상계')
+                offset_target, remaining, excluded = result
+                offset_links._q.setToolTip(str(offset_target))
+                offset_links._q.show()
+                status.set(f'상계 완료 · 미처리 잔여 {remaining:,}건 · 상계 제외 {excluded:,}건 · {Path(source).name}')
+                open_offset_result('file')
 
             def failed(error):
-                status.set('미처리 상계 중단 · 선택한 파일을 확인하세요.')
-                messagebox.showerror('미처리 상계 중단', str(error), parent=window)
+                offset_button.configure(text='미처리 상계')
+                status.set(f'미처리 상계 중단 · {error}')
 
-            export_task.run(work, done, failed)
+            if export_task.run(work, done, failed, show_dialog=False):
+                status.set(f'미처리 상계 중… · {Path(source).name}')
         def open_download():
             from hometax_ui import open_hometax
             selected_month=int(choice.get()[:-1]) if mode.get()=='월 단위 검증' else PERIODS[choice.get()][0]
@@ -129,6 +150,7 @@ def main():
         button=ttk.Button(folder_actions,text='검증 실행',command=lambda:execute(),style='Primary.TButton',padding=(10,5))
         button.pack(side='right',padx=(8,0))
         offset_button=ttk.Button(folder_actions,text='미처리 상계',command=open_offset)
+        offset_button._q.setToolTip('원본 Excel 파일을 선택하면 바로 상계하고 결과를 엽니다.')
         offset_button.pack(side='right',padx=(8,0))
         ttk.Button(folder_actions,text='연도 폴더 만들기',command=create_folders).pack(side='right')
         def export_school():
@@ -140,6 +162,8 @@ def main():
             open_school_export(window,path.get(),year.get(),selected_month,center_window)
 
         def update_preview(*_):
+            nonlocal offset_folder
+            offset_folder = None
             try:
                 preview.set(str(year_folder(path.get(),year.get())/choice.get()))
                 path_note._q.setToolTip(preview.get())
@@ -188,7 +212,14 @@ def main():
             export_task.run(work,done,lambda error:messagebox.showerror('Excel 저장',str(error),parent=window))
         excel_button=ttk.Button(folder_actions,text='엑셀로 열기',command=open_excel,state='disabled')
         excel_button.pack(side='right',before=button,padx=(8,0))
-        ttk.Label(frame,text='월별 홈택스·학사 자료 각 4종을 준비하고, 학사 조회 기간을 선택 월과 맞춰 주세요.',wraplength=1000).pack(fill='x',pady=(6,8))
+        instructions = ttk.Frame(frame)
+        instructions.pack(fill='x',pady=(6,8))
+        offset_links = ttk.Label(instructions, text='<a href="file">상계 결과 열기</a>　<a href="folder">저장 폴더</a>')
+        offset_links._q.setTextInteractionFlags(tk.C.Qt.TextInteractionFlag.TextBrowserInteraction)
+        offset_links._q.linkActivated.connect(open_offset_result)
+        offset_links.pack(side='left',padx=(0,12))
+        offset_links._q.hide()
+        ttk.Label(instructions,text='월별 홈택스·학사 자료 각 4종을 준비하고, 학사 조회 기간을 선택 월과 맞춰 주세요.',wraplength=1000).pack(fill='x',expand=True)
         status=tk.StringVar(value='검증 결과는 화면에 표시합니다. 엑셀로 열기를 누르면 저장 후 엽니다.')
         window._work_status=status
         ttk.Label(frame,textvariable=status,wraplength=1000,style='Muted.TLabel').pack(side='bottom',fill='x',pady=6)
