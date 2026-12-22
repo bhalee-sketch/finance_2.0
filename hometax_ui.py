@@ -67,7 +67,7 @@ def open_hometax(parent,root_path,initial_year,initial_month,center,open_file):
     buttons=ttk.Frame(body);buttons.pack(fill='x',pady=12)
     signed=ttk.Frame(body);signed.pack(fill='x',pady=(0,6))
     chrome_folder=tk.StringVar(value=str(downloads_folder()))
-    ttk.Label(body,text='Chrome에서 홈택스 첫 화면과 대상 사업자를 확인하세요. 원본은 Chrome 다운로드 폴더에 남습니다.',
+    ttk.Label(body,text='첫 화면 또는 합계표 조회에서 사업자를 확인하세요. Chrome이 여러 파일 다운로드를 요청하면 직접 확인하세요.',
               style='Muted.TLabel',wraplength=800).pack(fill='x',pady=(0,8))
     tree=ttk.Treeview(body,columns=('kind','state','info'),show='headings',height=5)
     for key,label,width in [('kind','자료 종류',150),('state','진행',125),('info','저장 파일 / 확인사항',500)]:tree.heading(key,text=label);tree.column(key,width=width,anchor='w')

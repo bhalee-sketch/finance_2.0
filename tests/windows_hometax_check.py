@@ -127,7 +127,14 @@ def check_windows(folder):
     profile = folder/'test-profile'
     config = profile/'Default'/'Preferences'
     config.parent.mkdir(parents=True)
-    config.write_text(json.dumps({'download':{'default_directory':str(downloads),'prompt_for_download':False}}))
+    # Model a user who approved multiple files from this one test origin.
+    # Only the disposable profile knows this randomly assigned loopback port.
+    config.write_text(json.dumps({
+        'download': {'default_directory':str(downloads),'prompt_for_download':False},
+        'profile': {'content_settings': {'exceptions': {'automatic_downloads': {
+            url.rstrip('/')+',*': {'setting':1}
+        }}}}
+    }))
     proc = subprocess.Popen([str(chrome), '--no-first-run', '--no-default-browser-check',
                              '--user-data-dir='+str(profile),url])
     try:

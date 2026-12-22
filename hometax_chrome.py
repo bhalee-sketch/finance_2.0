@@ -61,7 +61,7 @@ def receive(folder, before, staging, kind, check, timeout=100):
         else:
             previous = None
         time.sleep(.4)
-    raise DownloadError('새 파일을 확인하지 못했습니다. Chrome 다운로드 폴더와 저장 확인창을 확인하세요.')
+    raise DownloadError('새 파일을 확인하지 못했습니다. Chrome의 여러 파일 다운로드 요청과 저장 폴더를 확인하고 다시 실행하세요.')
 
 
 def verify_report(path, original_name, kind, total, year, month):
@@ -196,7 +196,7 @@ class SignedInDownloader(DownloadBatch):
         page = self.wait(lambda p:POPUP in compact(p.text) and p.find('엑셀'),
                          '파일 종류 선택 창을 확인하세요.')
         total = popup_total(page)
-        self.step(kind+' 엑셀 받기 · Chrome 확인창이 뜨면 직접 확인하세요')
+        self.step(kind+' 엑셀 받기 · 홈택스의 여러 파일 다운로드 요청이 뜨면 직접 확인하세요')
         before = snapshot(self.folder)
         if any(p.suffix.lower()=='.crdownload' for p in before):
             raise DownloadError('진행 중인 Chrome 다운로드를 마친 뒤 다시 시도하세요.')
