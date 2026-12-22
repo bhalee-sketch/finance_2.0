@@ -10,7 +10,7 @@ from itertools import islice
 
 from hometax_controls import PARTNER_NUMBERS
 from hometax_download import DownloadBatch, DownloadError, period_visible, validate_excel
-from hometax_desktop import DetachedControl, DocumentPending, compact, desktop
+from hometax_desktop import DetachedControl, DocumentPending, MultipleHomeTaxWindows, compact, desktop
 from verifier import excel_rows
 
 EXCEL = {'.xls', '.xlsx', '.xlsm'}
@@ -112,12 +112,12 @@ def popup_total(page):
 
 
 class SignedInDownloader(DownloadBatch):
-    def __init__(self, screen, folder, stop, progress, *, new_tab=False, secret=None):
+    def __init__(self, screen, folder, stop, progress, *, request_password=None):
         super().__init__(stop, progress)
         self.screen = screen
         self.folder = Path(folder)
-        self.new_tab = new_tab
-        self.secret = secret
+        self.mode = '자동 확인'
+        self.request_password = request_password
         self.login_stage = None
         self.started = False
         self.last_page = None
@@ -126,7 +126,10 @@ class SignedInDownloader(DownloadBatch):
         # 버튼 개수만 기록한다. 페이지 본문, 파일명, URL, 입력값은 수집하지 않는다.
         try:
             info = {'stage': self.stage, 'error': type(error).__name__,
-                    'mode': '새 탭 로그인' if self.new_tab else '로그인된 탭'}
+                    'mode': self.mode}
+            discovery = getattr(self.screen, 'discovery', None)
+            if isinstance(discovery, dict):
+                info['chrome'] = discovery
             if self.login_stage:
                 info['login_stage'] = self.login_stage
             if self.last_page is not None:
@@ -170,7 +173,7 @@ class SignedInDownloader(DownloadBatch):
                 and (page.find('매입', True) or page.find('매출', True))
                 and page.find('조회'))
 
-    def certificate_login(self):
+    def certificate_login(self, secret):
         """Run each login action at most once. Secure keypads remain under user control."""
         actions = ('하드디스크 이동식', '공동·금융인증서', '공동·금융인증', '로그인')
         remaining = actions
@@ -206,42 +209,79 @@ class SignedInDownloader(DownloadBatch):
         if page.find('로그아웃'):
             return
         self.step('공동인증서 로그인')
-        page.submit_certificate(row, self.secret, self.check)
+        page.submit_certificate(row, secret, self.check)
 
-    def login_new_tab(self):
-        message = '로그인 확인 중 · 추가 인증이나 사업자 선택이 필요하면 Chrome에서 완료하세요'
-        try:
+    def connect(self):
+        self.step('열린 Chrome에서 홈택스 확인')
+        deadline = time.monotonic()+60
+        while True:
+            self.check()
+            try:
+                attached = self.screen.select_window()
+                break
+            except MultipleHomeTaxWindows as exc:
+                if time.monotonic() >= deadline:
+                    raise
+                if self.stage != str(exc):
+                    self.step(str(exc))
+                time.sleep(.5)
+        self.mode = '기존 탭' if attached else '새 탭'
+        if not attached:
             self.step('Chrome 새 탭에서 홈택스 여는 중')
             self.screen.open_home(self.check)
-            if self.secret is not None:
-                try:
-                    self.certificate_login()
-                except DownloadError as exc:
-                    self.check()
-                    self.login_stage = self.stage
-                    message = f'{self.stage} 중 {exc} Chrome에서 직접 로그인하면 이어서 받습니다'
-                except Exception:
-                    # Do not expose UIA arguments or retry a password.
-                    self.login_stage = self.stage
-                    message = f'{self.stage} 중 자동 입력이 중단되었습니다. Chrome에서 직접 로그인하면 이어서 받습니다'
+
+    @staticmethod
+    def session_active(page):
+        return bool(page.find('로그아웃') or (
+            getattr(page, 'report_titles', None) and not page.find('로그인')
+            and SignedInDownloader.form(page)))
+
+    def ensure_login(self):
+        self.step('홈택스 로그인 상태 확인')
+        # Login can appear briefly while HomeTax restores a session. Require
+        # a second reading before opening a password dialog. Unknown is not logout.
+        logged_out = False
+        def known_state(page):
+            nonlocal logged_out
+            if self.session_active(page):
+                return True
+            login = any(page.find(label) for label in ('로그인','공동·금융인증','공동·금융인증서','하드디스크 이동식'))
+            confirmed = login and logged_out
+            logged_out = login
+            return confirmed
+
+        page = self.wait(known_state, '로그인 상태를 확인하지 못했습니다. 홈택스 첫 화면을 열어 주세요.',
+                         30, login=True)
+        if self.session_active(page):
+            return
+        self.step('공동인증서 비밀번호 입력 대기')
+        secret = self.request_password() if self.request_password else None
+        if secret is None:
+            raise DownloadError('공동인증서 로그인을 취소했습니다.')
+        message = '로그인 확인 중 · 추가 인증이나 사업자 선택이 필요하면 Chrome에서 완료하세요'
+        try:
+            self.check()
+            self.certificate_login(secret)
+        except DownloadError as exc:
+            self.check()
+            self.login_stage = self.stage
+            message = f'{self.stage} 중 {exc} Chrome에서 직접 로그인하면 이어서 받습니다'
+        except Exception:
+            # Do not expose UIA arguments or retry a password.
+            self.login_stage = self.stage
+            message = f'{self.stage} 중 자동 입력이 중단되었습니다. Chrome에서 직접 로그인하면 이어서 받습니다'
         finally:
-            if self.secret is not None:
-                self.secret.clear()
-                self.secret = None
+            secret.clear()
         self.step(message)
-        self.wait(lambda p:p.find('로그아웃'), '로그인 대기 시간이 지났습니다. 로그인 후 열린 탭에서 다시 시작하세요.',
+        self.wait(self.session_active, '로그인 대기 시간이 지났습니다. 로그인 후 다시 시작하세요.',
                   300, login=True)
 
     def navigate(self):
         if self.started:
             self.wait(self.form, '홈택스 합계표 조회 화면을 확인하세요.')
             return
-        if self.new_tab:
-            self.login_new_tab()
-        else:
-            self.step('로그인된 홈택스 확인')
-            self.screen.select_window()
-            self.wait(lambda p:p.find('로그아웃'), '홈택스 로그인과 대상 사업자를 확인하세요.', 10)
+        self.connect()
+        self.ensure_login()
         hint = '홈택스에서 합계표 조회를 직접 열어 주세요. 열리면 자동으로 계속합니다.'
         for name in ('나의 메뉴', '합계표 조회'):
             self.step(name+' 확인 · '+hint)
@@ -322,9 +362,8 @@ class SignedInDownloader(DownloadBatch):
             page.click('취소')
 
 
-def download_signed_in(root, year, month, folder, stop, progress, *, new_tab=True, secret=None):
+def download_signed_in(root, year, month, folder, stop, progress, *, request_password):
     if not Path(folder).is_dir():
         raise DownloadError('기본 다운로드 폴더가 없습니다. ‘Chrome 원본 위치 변경’에서 Chrome이 파일을 받는 폴더를 지정하세요.')
     with desktop() as screen:
-        return SignedInDownloader(screen, folder, stop, progress, new_tab=new_tab,
-                                  secret=secret).run(root, year, month)
+        return SignedInDownloader(screen, folder, stop, progress, request_password=request_password).run(root, year, month)

@@ -18,7 +18,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from hometax_chrome import SignedInDownloader
 from hometax_desktop import desktop
 from hometax_download import DownloadError
-from hometax_login import OneTimePassword
 from verifier import KINDS
 
 HTML = """<!doctype html><meta charset="UTF-8"><title>홈택스 UI test</title>
@@ -160,8 +159,9 @@ def check_windows(folder):
             deadline = time.monotonic()+20
             while True:
                 try:
-                    screen.select_window()
-                    break
+                    if screen.select_window():
+                        break
+                    raise DownloadError('Chrome 창 대기')
                 except DownloadError:
                     if time.monotonic()>=deadline:
                         raise
@@ -169,11 +169,15 @@ def check_windows(folder):
             original_window = screen.main.CurrentNativeWindowHandle
             existing = set(screen.browser_tabs(screen.main))
             assert existing, 'Chrome native tab strip not found'
-            secret = OneTimePassword('unused-test-only')
-            batch = SignedInDownloader(screen, downloads, threading.Event(), print, new_tab=True, secret=secret)
-            with patch('hometax_desktop.launch_home', open_test_tab):
+            def no_password():
+                raise AssertionError('A signed-in session must not prompt for a password')
+            batch = SignedInDownloader(screen, downloads, threading.Event(), print, request_password=no_password)
+            batch.navigate()
+            assert set(screen.browser_tabs(screen.main)) == existing
+            # Simulate an inactive HomeTax tab. Chrome still has a session in the new tab.
+            batch = SignedInDownloader(screen, downloads, threading.Event(), print, request_password=no_password)
+            with patch.object(screen, 'select_window', return_value=False), patch('hometax_desktop.launch_home', open_test_tab):
                 batch.navigate()
-            assert secret.take() == '', 'Already logged in, discard unused password'
             assert screen.main.CurrentNativeWindowHandle == original_window
             assert set(screen.browser_tabs(screen.main)) > existing
             form = batch.wait(lambda p:p.selected('전자세금계산서'), 'initial selection not recognized', 5)

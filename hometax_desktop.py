@@ -24,6 +24,10 @@ PATTERNS = {'Invoke':10000, 'Value':10002, 'ExpandCollapse':10005,
             'SelectionItem':10010, 'Toggle':10015, 'LegacyIAccessible':10018}
 
 
+class MultipleHomeTaxWindows(DownloadError):
+    """Wait for the user to focus the intended Chrome window."""
+
+
 class DocumentPending(DownloadError):
     """Chrome temporarily has no readable document in the selected tab."""
 
@@ -109,6 +113,8 @@ class ChromeScreen:
         self.window = None
         self.main = None
         self.tab = None
+        self.pinned_document = None
+        self.discovery = {}
         self.cache = api.CreateCacheRequest()
         for prop in (CONTROL_TYPE, NAME, ENABLED, OFFSCREEN):
             self.cache.AddProperty(prop)
@@ -152,23 +158,43 @@ class ChromeScreen:
 
     def browser_tabs(self, window):
         # Restrict the search to Chrome's own tab strip, never tabs inside a web page.
-        strip = window.FindFirst(DESCENDANTS, self.condition(TAB_LIST))
-        if not strip:
-            return {}
-        parent = strip
-        while parent and not self.api.CompareElements(parent, window):
-            if parent.CurrentControlType == DOCUMENT:
-                return {}
-            parent = self.api.RawViewWalker.GetParentElement(parent)
-        if not parent:
-            return {}
-        tabs = strip.FindAll(DESCENDANTS, self.condition(TAB_ITEM))
-        return {tuple(t.GetRuntimeId()): t for t in elements(tabs)}
+        strips = window.FindAll(DESCENDANTS, self.condition(TAB_LIST))
+        tabs = {}
+        for strip in elements(strips):
+            parent = strip
+            while parent and not self.api.CompareElements(parent, window):
+                if parent.CurrentControlType == DOCUMENT:
+                    break
+                parent = self.api.RawViewWalker.GetParentElement(parent)
+            if parent and self.api.CompareElements(parent, window):
+                items = strip.FindAll(DESCENDANTS, self.condition(TAB_ITEM))
+                tabs.update((tuple(t.GetRuntimeId()), t) for t in elements(items))
+        return tabs
+
+    def tab_selected(self, tab):
+        selection = self.pattern(tab, 'SelectionItem')
+        if selection:
+            return bool(selection.CurrentIsSelected)
+        legacy = self.pattern(tab, 'LegacyIAccessible')
+        return bool(legacy and legacy.CurrentState & 2)  # STATE_SYSTEM_SELECTED
+
+    def bind(self, window, doc, tab):
+        self.main = self.window = window
+        self.tab = tab
+        # Some Chrome builds expose a verified Document but no native tab strip.
+        # In that case require this exact document on every subsequent read/action.
+        self.pinned_document = None if tab is not None else doc
+        self.discovery['binding'] = 'tab' if tab is not None else 'document'
 
     def open_home(self, check, timeout=40):
         """Only bind a newly selected tab that has loaded a trusted HomeTax document."""
         check()
-        before = {w.CurrentNativeWindowHandle: set(self.browser_tabs(w)) for w in self.chrome_windows()}
+        before = {}
+        previous_docs = {}
+        for window in self.chrome_windows():
+            handle = window.CurrentNativeWindowHandle
+            before[handle] = set(self.browser_tabs(window))
+            previous_docs[handle] = self.document(window)
         check()
         launch_home()
         deadline = time.monotonic()+timeout
@@ -176,34 +202,41 @@ class ChromeScreen:
             check()
             found = []
             for window in self.chrome_windows():
-                if window.CurrentIsOffscreen or '홈택스' not in compact(window.CurrentName):
+                if window.CurrentIsOffscreen:
                     continue
-                if not self.document(window):
+                doc = self.document(window)
+                if not doc:
                     continue
-                previous = before.get(window.CurrentNativeWindowHandle, set())
+                handle = window.CurrentNativeWindowHandle
+                previous = before.get(handle, set())
                 tabs = self.browser_tabs(window)
-                if len(tabs) <= len(previous):
-                    continue
-                for key in tabs.keys() - previous:
-                    tab = tabs[key]
-                    selection = self.pattern(tab, 'SelectionItem')
-                    if selection and selection.CurrentIsSelected:
-                        found.append((window, tab))
+                added = tabs.keys() - previous
+                selected = [tabs[key] for key in added if self.tab_selected(tabs[key])]
+                if len(tabs) > len(previous) and selected:
+                    found.extend((window, doc, tab) for tab in selected)
+                elif (not previous_docs.get(handle) and not any(self.tab_selected(t) for t in tabs.values())
+                      and (not tabs or len(added) == 1)):
+                    # The visible document changed to HomeTax after launch, but
+                    # Chrome did not expose an active tab. Pin the document.
+                    found.append((window, doc, None))
             if len(found) > 1:
                 raise DownloadError('새 홈택스 탭이 여러 개입니다. 작업할 탭 하나만 선택해 주세요.')
             if found:
-                self.main, self.tab = found[0]
-                self.window = self.main
+                self.bind(*found[0])
                 return
             if time.monotonic() >= deadline:
-                raise DownloadError('새 홈택스 탭을 확인하지 못했습니다. 홈택스 탭을 선택하고 ‘로그인된 홈택스에서 4종 받기’를 눌러 주세요.')
+                raise DownloadError('새 홈택스 탭을 확인하지 못했습니다. 홈택스 탭을 선택하고 ‘홈택스 내려받기’를 다시 눌러 주세요.')
             time.sleep(.3)
 
     def check_tab(self):
+        if self.pinned_document is not None:
+            current = self.document(self.main)
+            if current and self.api.CompareElements(self.pinned_document, current):
+                return
+            raise DownloadError('홈택스 문서가 변경되었습니다. 대상 탭에서 다시 시작하세요.')
         if self.tab is not None:
             try:
-                selection = self.pattern(self.tab, 'SelectionItem')
-                if selection and selection.CurrentIsSelected:
+                if self.tab_selected(self.tab):
                     return
             except Exception as exc:
                 if not isinstance(exc, OSError) and not hasattr(exc, 'hresult'):
@@ -211,19 +244,27 @@ class ChromeScreen:
             raise DownloadError('홈택스 탭을 닫았거나 다른 탭으로 전환했습니다. 작업을 중단합니다.')
 
     def select_window(self):
-        found = [w for w in self.chrome_windows() if not w.CurrentIsOffscreen
-                 and '홈택스' in compact(w.CurrentName) and self.document(w)]
-        if len(found) > 1:
-            raise DownloadError('홈택스가 표시된 Chrome 창이 여러 개입니다. 대상 창 하나만 표시하세요.')
+        windows = [w for w in self.chrome_windows() if not w.CurrentIsOffscreen]
+        found = [(w, doc) for w in windows if (doc := self.document(w))]
+        self.discovery.update(chrome_windows=len(windows), hometax_windows=len(found))
         if not found:
-            raise DownloadError('Chrome에서 홈택스에 로그인하고 첫 화면 탭을 선택하세요. 창을 최소화하지 마세요.')
-        self.window = self.main = found[0]
-        selected = [tab for tab in self.browser_tabs(self.main).values()
-                    if (selection := self.pattern(tab, 'SelectionItem')) and selection.CurrentIsSelected]
-        if len(selected) != 1:
-            raise DownloadError('현재 Chrome 탭을 확인할 수 없습니다. 홈택스 탭을 선택해 주세요.')
-        self.tab = selected[0]
-        ctypes.windll.user32.SetForegroundWindow(wt.HWND(self.window.CurrentNativeWindowHandle))
+            return False
+        if len(found) > 1:
+            foreground = ctypes.windll.user32.GetForegroundWindow
+            foreground.restype = wt.HWND
+            handle = foreground()
+            found = [(w, doc) for w, doc in found if w.CurrentNativeWindowHandle == handle]
+            if len(found) != 1:
+                raise MultipleHomeTaxWindows('홈택스 창이 여러 개입니다. 받을 창을 맨 앞으로 가져오세요.')
+        window, doc = found[0]
+        tabs = self.browser_tabs(window)
+        selected = [tab for tab in tabs.values() if self.tab_selected(tab)]
+        self.discovery.update(tabs=len(tabs), selected_tabs=len(selected))
+        if len(selected) > 1:
+            raise DownloadError('선택된 Chrome 탭이 여러 개입니다. 대상 탭을 확인하세요.')
+        self.bind(window, doc, selected[0] if selected else None)
+        ctypes.windll.user32.SetForegroundWindow(wt.HWND(window.CurrentNativeWindowHandle))
+        return True
 
     def active_window(self):
         # 별도 팝업을 허용하는 경우에도 선택한 창이 소유한 Chrome 창으로 한정한다.
@@ -483,7 +524,7 @@ class Page:
                        and n.CachedIsEnabled and pattern.fullmatch(n.CachedName or '')]
         visible = [n for n in matches if not n.CachedIsOffscreen]
         # 접힌 메뉴의 숨은 링크를 실행하지 않는다.
-        if name in ('나의 메뉴', '합계표 조회', '로그인', '공동·금융인증', '공동·금융인증서', '하드디스크 이동식'):
+        if name in ('나의 메뉴', '합계표 조회', '로그아웃', '로그인', '공동·금융인증', '공동·금융인증서', '하드디스크 이동식'):
             return visible
         return visible or matches
 
