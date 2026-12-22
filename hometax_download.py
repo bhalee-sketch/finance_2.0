@@ -8,10 +8,12 @@ from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlparse
 from verifier import KINDS,year_folder,excel_rows,read,key
-from hometax_controls import locate_radio,selected,candidates,control_name
+from hometax_controls import locate_radio,selected,candidates,control_name,PARTNER_NUMBERS,PARTNER_SORTS
 
 HOME='https://www.hometax.go.kr/'
 MENU='나의 메뉴 → 합계표 조회'
+# The verification table has its own order. Keep each HomeTax category open for both sides.
+DOWNLOAD_ORDER=('매입세금계산서','매출세금계산서','매입계산서','매출계산서')
 
 class DownloadError(ValueError):pass
 
@@ -101,7 +103,7 @@ class DownloadBatch:
         if not 1<=int(month)<=12:raise DownloadError('월을 1~12 사이로 선택하세요.')
         stage=year_folder(root,year)/'홈택스확인대기'/datetime.now().strftime('%Y%m%d_%H%M%S_%f')
         stage.mkdir(parents=True,exist_ok=True)
-        for kind in KINDS:
+        for kind in DOWNLOAD_ORDER:
             saved=None
             try:
                 self.step(f'{kind} 기존 파일 확인')
@@ -121,7 +123,7 @@ class DownloadBatch:
                 if diagnostic:message+=f" / 진단: {diagnostic}"
                 out.append((kind,'저장 완료·중단' if saved else '중단',(str(saved)+' / ' if saved else '')+message));break
         attempted={r[0] for r in out}
-        out.extend((k,'미실행','앞 단계 확인 후 다시 시도하세요.') for k in KINDS if k not in attempted)
+        out.extend((k,'미실행','앞 단계 확인 후 다시 시도하세요.') for k in DOWNLOAD_ORDER if k not in attempted)
         if not any(stage.iterdir()):stage.rmdir()
         return out
 
@@ -286,6 +288,26 @@ class BrowserDownloader(DownloadBatch):
             except DownloadError:pass
             if time.monotonic()>=deadline:raise DownloadError(f'«{name}» 준비 대기 시간이 초과되었습니다. Chrome의 조회 결과와 안내창을 확인하세요.')
             self.pause()
+    def sort_purchases(self,frame):
+        self.step('매입 명세 거래처등록번호 선택')
+        def normalized(text):
+            return ''.join(text.split())
+        choices=[]
+        for select in self.visible(frame.locator('select')):
+            current=select.locator('option:checked')
+            if current.count()!=1 or normalized(current.inner_text()) not in PARTNER_SORTS:continue
+            targets=[label for label in select.locator('option').all_text_contents()
+                     if normalized(label) in PARTNER_NUMBERS]
+            if len(targets)==1:choices.append((select,targets[0]))
+        if len(choices)!=1:raise DownloadError('거래처등록번호 정렬 목록을 확인할 수 없습니다.')
+        select,label=choices[0]
+        select.select_option(label=label)
+        if normalized(select.locator('option:checked').inner_text()) not in PARTNER_NUMBERS:
+            raise DownloadError('거래처등록번호 선택을 확인할 수 없습니다.')
+        self.step('매입 명세 정렬 확인')
+        self.click(self.control(frame,'확인'))
+        self.ready(frame,'파일내려받기')
+
     def download_popup(self):
         deadline=time.monotonic()+30
         while True:
@@ -312,6 +334,7 @@ class BrowserDownloader(DownloadBatch):
         if not period_visible(frame.locator('body').inner_text(),year,month):raise DownloadError('조회 결과의 거래기간이 선택 연월과 일치하는지 확인할 수 없습니다.')
         self.step('명세서 조회 버튼 클릭');self.click(self.control(frame,'명세서 조회'))
         self.step('명세서 파일내려받기 버튼 대기');self.ready(frame,'파일내려받기')
+        if side=='매입':self.sort_purchases(frame)
         self.step('파일내려받기 버튼 클릭');self.click(self.control(frame,'파일내려받기'))
         self.step('엑셀 팝업 및 전체 건수 확인')
         popup,button=self.download_popup();body=popup.locator('body').inner_text()

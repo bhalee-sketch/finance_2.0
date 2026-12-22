@@ -9,7 +9,7 @@ import subprocess
 import time
 from urllib.parse import urlparse
 
-from hometax_controls import control_name, radio_name
+from hometax_controls import PARTNER_NUMBERS, PARTNER_SORTS, control_name, radio_name
 from hometax_login import certificate_flags
 from hometax_download import HOME, DownloadError, download_dialog, is_hometax
 
@@ -22,6 +22,14 @@ TAB_LIST, TAB_ITEM, TREE_ITEM = 50018, 50019, 50024
 ACTIONS = (BUTTON, LINK, MENU_ITEM, TAB_ITEM, TREE_ITEM)
 PATTERNS = {'Invoke':10000, 'Value':10002, 'ExpandCollapse':10005,
             'SelectionItem':10010, 'Toggle':10015, 'LegacyIAccessible':10018}
+
+
+class DocumentPending(DownloadError):
+    """Chrome temporarily has no readable document in the selected tab."""
+
+
+class DetachedControl(DownloadError):
+    """The old control disappeared before any action was dispatched."""
 
 
 def compact(text):
@@ -121,14 +129,20 @@ class ChromeScreen:
             return unknown.QueryInterface(getattr(self.uia, 'IUIAutomation'+name+'Pattern'))
 
     def value(self, node):
-        provider = self.pattern(node, 'Value') or self.pattern(node, 'LegacyIAccessible')
-        return provider.CurrentValue if provider else ''
+        for name in ('Value', 'LegacyIAccessible'):
+            provider = self.pattern(node, name)
+            if provider:
+                value = provider.CurrentValue
+                if value:
+                    return value
+        return ''
 
-    def document(self, window):
+    def document(self, window, *, wait_for_load=False):
         doc = window.FindFirst(DESCENDANTS, self.document_type)
-        if doc and not doc.CurrentIsOffscreen and is_hometax(self.value(doc) or ''):
-            return doc
-        return None
+        address = self.value(doc) if doc and not doc.CurrentIsOffscreen else ''
+        if wait_for_load and self.tab is not None and address in ('', 'about:blank'):
+            raise DocumentPending('홈택스 화면 갱신을 기다리는 중입니다.')
+        return doc if is_hometax(address) else None
 
     def chrome_windows(self):
         windows = self.api.GetRootElement().FindAll(CHILDREN, self.api.CreatePropertyCondition(30012, 'Chrome_WidgetWin_1'))
@@ -194,7 +208,7 @@ class ChromeScreen:
             except Exception as exc:
                 if not isinstance(exc, OSError) and not hasattr(exc, 'hresult'):
                     raise
-            raise DownloadError('새 홈택스 탭을 닫았거나 다른 탭으로 전환했습니다. 작업을 중단합니다.')
+            raise DownloadError('홈택스 탭을 닫았거나 다른 탭으로 전환했습니다. 작업을 중단합니다.')
 
     def select_window(self):
         found = [w for w in self.chrome_windows() if not w.CurrentIsOffscreen
@@ -204,6 +218,11 @@ class ChromeScreen:
         if not found:
             raise DownloadError('Chrome에서 홈택스에 로그인하고 첫 화면 탭을 선택하세요. 창을 최소화하지 마세요.')
         self.window = self.main = found[0]
+        selected = [tab for tab in self.browser_tabs(self.main).values()
+                    if (selection := self.pattern(tab, 'SelectionItem')) and selection.CurrentIsSelected]
+        if len(selected) != 1:
+            raise DownloadError('현재 Chrome 탭을 확인할 수 없습니다. 홈택스 탭을 선택해 주세요.')
+        self.tab = selected[0]
         ctypes.windll.user32.SetForegroundWindow(wt.HWND(self.window.CurrentNativeWindowHandle))
 
     def active_window(self):
@@ -223,15 +242,15 @@ class ChromeScreen:
     def read(self, *, login=False):
         self.check_tab()
         self.window = self.active_window()
-        doc = self.document(self.window)
+        doc = self.document(self.window, wait_for_load=not login)
         if not doc:
             if login:
                 return None  # wait through manual login redirects without interacting
-            raise DownloadError('홈택스 탭이 변경되었거나 화면을 확인할 수 없습니다.')
+            raise DownloadError('선택한 탭에서 홈택스 주소를 확인할 수 없습니다.')
         nodes = doc.FindAllBuildCache(DESCENDANTS, self.login_controls if login else self.controls, self.cache)
         return Page(self, doc, list(elements(nodes)))
 
-    def guard(self, doc, node):
+    def guard(self, doc, node, *, navigation=False):
         self.check_tab()
         current = self.document(self.window)
         if not current or not self.api.CompareElements(doc, current):
@@ -242,10 +261,16 @@ class ChromeScreen:
                 break
             if self.api.CompareElements(doc, parent):
                 return
-            if parent.CurrentControlType == DOCUMENT and not is_hometax(self.value(parent) or ''):
-                break
+            if parent.CurrentControlType == DOCUMENT:
+                address = self.value(parent)
+                # Only navigate inherited helper frames when the full parent
+                # chain leads back to this exact HomeTax document. Password
+                # entry still requires explicit HTTPS origins throughout.
+                inherited = navigation and address in ('about:blank', 'about:srcdoc')
+                if not inherited and not is_hometax(address):
+                    raise DownloadError('내부 화면의 홈택스 주소를 확인할 수 없습니다.')
             parent = self.api.RawViewWalker.GetParentElement(parent)
-        raise DownloadError('홈택스 문서에 속한 항목인지 확인할 수 없습니다.')
+        raise DetachedControl('홈택스 문서에서 선택한 항목이 사라졌습니다.')
 
     def invoke(self, node):
         action = self.pattern(node, 'Invoke')
@@ -361,7 +386,7 @@ class Page:
         return rows[0] if rows else None
 
     def select_certificate(self, row):
-        self.screen.guard(self.doc, row)
+        self.screen.guard(self.doc, row, navigation=True)
         selection = self.screen.pattern(row, 'SelectionItem')
         if selection:
             if not selection.CurrentIsSelected:
@@ -475,7 +500,7 @@ class Page:
         node = self.find(name)
         if not node:
             raise DownloadError(f'«{name}» 버튼을 확인할 수 없습니다.')
-        self.screen.guard(self.doc, node)
+        self.screen.guard(self.doc, node, navigation=True)
         if node.CachedControlType in (TAB_ITEM, TREE_ITEM):
             selection = self.screen.pattern(node, 'SelectionItem')
             if selection:
@@ -536,18 +561,51 @@ class Page:
             raise DownloadError(f'조회 {unit} 선택 목록이 여러 개입니다. 합계표 조회 하나만 열어 주세요.')
         return matches[0]
 
+    def partner_sort(self):
+        candidates = [(node, label) for node, label in self.combos if label in PARTNER_SORTS]
+        if len(candidates) > 1:
+            raise DownloadError('거래처 정렬 목록이 여러 개입니다. 명세 화면 하나만 열어 주세요.')
+        return candidates[0] if candidates else (None, None)
+
+    def choose_registration(self):
+        node, label = self.partner_sort()
+        if node is None:
+            raise DownloadError('거래처 정렬 목록이 없습니다.')
+        if label not in PARTNER_NUMBERS:
+            self.choose_option(node, PARTNER_NUMBERS.__contains__, '거래처등록번호')
+
+    def sort_confirmation(self):
+        # The sort bar has direction and page-size combos between the sort key
+        # and its Apply button. Never accept an unrelated confirmation dialog.
+        node, label = self.partner_sort()
+        if label not in PARTNER_NUMBERS:
+            return None
+        after_sort = False
+        for item in self.nodes:
+            if item is node:
+                after_sort = True
+            elif after_sort and item.CachedControlType in (BUTTON, LINK):
+                if (item.CachedIsEnabled and compact(item.CachedName) == '확인'
+                        and self.find('확인') is item):
+                    return item
+                break
+        return None
+
     def choose(self, unit, number):
         node, current = self.period(unit)
         if node is None:
             raise DownloadError(f'조회 {unit} 선택 목록이 없습니다.')
         if current == number:
             return
+        self.choose_option(node, lambda label:label.rstrip(unit).lstrip('0') == str(number), f'{number}{unit}')
+
+    def choose_option(self, node, matches, description):
         self.screen.guard(self.doc, node)
         # Chrome can expose the list items even when the select is collapsed.
         # Opening a native picker can replace those nodes asynchronously.
         def choices():
             options = node.FindAll(DESCENDANTS, self.screen.condition(ITEM, MENU_ITEM))
-            return [n for n in elements(options) if compact(n.CurrentName).rstrip(unit).lstrip('0') == str(number)]
+            return [n for n in elements(options) if matches(compact(n.CurrentName))]
 
         found = choices()
         if not found:
@@ -560,7 +618,7 @@ class Page:
                     if found:
                         break
         if len(found) != 1:
-            raise DownloadError(f'Chrome에서 {number}{unit}을 직접 선택한 뒤 다시 시작하세요.')
+            raise DownloadError(f'Chrome에서 {description} 항목을 직접 선택한 뒤 다시 시작하세요.')
         option = found[0]
         self.screen.guard(self.doc, option)
         selection = self.screen.pattern(option, 'SelectionItem')

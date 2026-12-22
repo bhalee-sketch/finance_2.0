@@ -5,9 +5,9 @@ from pathlib import Path
 import qt_ui as tk
 from qt_ui import ttk,messagebox,filedialog
 from hometax_login import OneTimePassword,OWNER,EXPIRY
-from hometax_download import DownloadError
+from hometax_download import DOWNLOAD_ORDER,DownloadError
 from hometax_chrome import downloads_folder,download_signed_in
-from verifier import KINDS,year_folder
+from verifier import year_folder
 from ui_theme import dark_titlebar
 
 
@@ -50,7 +50,7 @@ def open_hometax(parent,root_path,initial_year,initial_month,center,open_file):
     window.minsize(860,620);center(window,1000,720)
     body=ttk.Frame(window,padding=18);body.pack(fill='both',expand=True)
     ttk.Label(body,text='홈택스 자료 내려받기',style='Section.TLabel').pack(anchor='w')
-    ttk.Label(body,text='Chrome 새 탭에서 홈택스에 접속해 매입·매출 세금계산서와 계산서 4종을 받습니다.',
+    ttk.Label(body,text='홈택스 내려받기를 누르면 공동인증서 비밀번호를 입력한 뒤 Chrome 새 탭에서 로그인하고 4종을 받습니다.',
               style='Muted.TLabel',wraplength=800).pack(fill='x',pady=(5,0))
     bar=ttk.Frame(body);bar.pack(fill='x',pady=12)
     year=tk.StringVar(value=str(initial_year));month=tk.StringVar(value=str(initial_month))
@@ -65,12 +65,12 @@ def open_hometax(parent,root_path,initial_year,initial_month,center,open_file):
     signed=ttk.Frame(body);signed.pack(fill='x',pady=(0,6))
     chrome_folder=downloads_folder()
     source_hint=tk.StringVar(value='Chrome 기본 다운로드 폴더에서 원본을 자동으로 찾습니다. 저장 위치를 바꾼 경우에만 지정하세요.')
-    ttk.Label(body,text=f'로그인이 필요하면 {OWNER} 공동인증서(만료일 {EXPIRY})를 찾습니다. 보안 키패드나 추가 인증은 Chrome에서 직접 진행하세요.',
+    ttk.Label(body,text=f'사용 인증서  ·  {OWNER} (만료일 {EXPIRY})    이미 로그인했다면 ‘로그인된 홈택스에서 4종 받기’를 눌러 주세요.',
               style='Muted.TLabel',wraplength=800).pack(fill='x',pady=(0,8))
     tree=ttk.Treeview(body,columns=('kind','state','info'),show='headings',height=5)
     for key,label,width in [('kind','자료 종류',150),('state','진행',125),('info','저장 파일 / 확인사항',500)]:tree.heading(key,text=label);tree.column(key,width=width,anchor='w')
     tree.pack(fill='both',expand=True)
-    for kind in KINDS:tree.insert('','end',iid=kind,values=(kind,'대기',''))
+    for kind in DOWNLOAD_ORDER:tree.insert('','end',iid=kind,values=(kind,'대기',''))
     status=tk.StringVar(value='인증·보안 안내가 나타나면 Chrome에서 직접 확인하세요. 작업 중에는 홈택스 탭을 유지해 주세요.')
     ttk.Label(body,textvariable=status,wraplength=800,style='Muted.TLabel').pack(fill='x',pady=10)
     messages=queue.Queue()
@@ -80,15 +80,6 @@ def open_hometax(parent,root_path,initial_year,initial_month,center,open_file):
 
     def send(kind,value=None):
         messages.put((kind,value))
-
-    def request_password():
-        # Only the UI thread can open the modal. Keep the reply local to this request.
-        reply=queue.Queue(maxsize=1)
-        send('password',reply)
-        while True:
-            try:return reply.get(timeout=.2)
-            except queue.Empty:
-                if stop.is_set():return None
 
     def cancel():
         stop.set()
@@ -117,19 +108,32 @@ def open_hometax(parent,root_path,initial_year,initial_month,center,open_file):
             year_folder(root_path,year.get());y,m=int(year.get()),int(month.get())
             if not 1<=m<=12:raise ValueError('월을 1~12 사이로 선택하세요.')
         except ValueError as e:messagebox.showerror('조회 조건',str(e),parent=window);return
+        secret=ask_certificate_password(window) if new_tab else None
+        if new_tab and secret is None:
+            status.set('로그인을 취소했습니다.')
+            return
         folder=chrome_folder
         def run_signed():
             try:
                 result=download_signed_in(root_path,y,m,folder,stop,lambda value:send('progress',value),
-                                          new_tab=new_tab,password_prompt=request_password if new_tab else None)
+                                          new_tab=new_tab,secret=secret)
                 send('done',result)
             except DownloadError as exc:send('error',str(exc))
             except Exception:send('error','홈택스 화면을 확인할 수 없습니다. Windows 화면 접근 권한과 다운로드 폴더를 확인하세요.')
-            finally:send('closed')
-        for kind in KINDS:tree.item(kind,values=(kind,'대기',''))
+            finally:
+                if secret is not None:secret.clear()
+                send('closed')
+        for kind in DOWNLOAD_ORDER:tree.item(kind,values=(kind,'대기',''))
         stop.clear();busy=True;update_buttons()
         status.set('Chrome 새 탭으로 홈택스를 엽니다.' if new_tab else '로그인된 홈택스 화면을 확인합니다.')
-        worker=threading.Thread(target=run_signed,daemon=True);worker.start()
+        try:
+            worker=threading.Thread(target=run_signed,daemon=True)
+            worker.start()
+        except RuntimeError:
+            if secret is not None:secret.clear()
+            busy=False
+            update_buttons()
+            status.set('내려받기를 시작하지 못했습니다. 다시 시도해 주세요.')
 
     new_tab_button=ttk.Button(primary,text='홈택스 내려받기',style='Primary.TButton',command=signed_download)
     new_tab_button.pack(side='left',padx=(0,7))
@@ -156,17 +160,7 @@ def open_hometax(parent,root_path,initial_year,initial_month,center,open_file):
         nonlocal busy
         while not messages.empty():
             kind,value=messages.get_nowait()
-            if kind=='password':
-                secret=None
-                try:
-                    if not stop.is_set():
-                        secret=ask_certificate_password(window)
-                finally:
-                    if stop.is_set() and secret is not None:
-                        secret.clear()
-                        secret=None
-                    value.put(secret)
-            elif kind=='progress':
+            if kind=='progress':
                 if not stop.is_set():status.set(value)
             elif kind=='done':
                 for item in value:tree.item(item[0],values=item)

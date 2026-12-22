@@ -18,6 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from hometax_chrome import SignedInDownloader
 from hometax_desktop import desktop
 from hometax_download import DownloadError
+from hometax_login import OneTimePassword
 from verifier import KINDS
 
 HTML = """<!doctype html><meta charset="UTF-8"><title>홈택스 UI test</title>
@@ -35,8 +36,14 @@ HTML = """<!doctype html><meta charset="UTF-8"><title>홈택스 UI test</title>
 <select id="month"><option>1월</option><option>11월</option></select>
 <button onclick="query()">조회</button>
 <div id="result" hidden>거래기간 : 2026.11.01 ~ 2026.11.30
-<button onclick="show('detail')">명세서 조회</button></div>
-<div id="detail" hidden><button onclick="show('popup')">파일내려받기</button></div>
+<button onclick="openDetails()">명세서 조회</button>
+<button id="file" onclick="if(ready)show('popup');else resetView()">파일내려받기</button>
+<div id="sortBar" hidden>
+<select id="sortKey"><option>거래처상호</option><option>거래처 등록번호</option></select>
+<select><option>오름차순</option></select>
+<select><option>10</option></select>
+<button onclick="ready=chosen.startsWith('매입') && get('sortKey').selectedIndex===1">확인</button>
+</div></div>
 <div id="popup" hidden>내려받기 파일 종류 선택 검색 총 건수 : 1
 <select><option>1~1</option></select>
 <button onclick="save()">엑셀</button><button onclick="resetView()">취소</button></div>
@@ -45,11 +52,17 @@ HTML = """<!doctype html><meta charset="UTF-8"><title>홈택스 UI test</title>
 const get=id=>document.getElementById(id);
 const show=id=>setTimeout(()=>get(id).hidden=false,250);
 const files=WORKBOOKS;
-let chosen;
+let chosen,ready=false;
 function query(){
  if(get('year').value!='2026년'||get('month').value!='11월'||!document.querySelector('[name=period]:checked')) return;
  chosen=document.querySelector('[name=side]:checked').value+document.querySelector('[name=tax]:checked').value;
+ ready=false;
+ get('sortKey').selectedIndex=0;
  show('result');
+}
+function openDetails(){
+ ready=chosen.startsWith('매출');
+ get('sortBar').hidden=false;
 }
 function save(){
  const a=document.createElement('a');
@@ -57,7 +70,7 @@ function save(){
  a.href=URL.createObjectURL(new Blob([Uint8Array.from(atob(files[chosen]), c=>c.charCodeAt(0))]));
  a.click();
 }
-function resetView(){for(const id of ['popup','detail','result'])get(id).hidden=true;}
+function resetView(){for(const id of ['popup','sortBar','result'])get(id).hidden=true;}
 </script>"""
 
 
@@ -156,15 +169,11 @@ def check_windows(folder):
             original_window = screen.main.CurrentNativeWindowHandle
             existing = set(screen.browser_tabs(screen.main))
             assert existing, 'Chrome native tab strip not found'
-            prompts = []
-            def unexpected_prompt():
-                prompts.append(True)
-                return None
-            batch = SignedInDownloader(screen, downloads, threading.Event(), print, new_tab=True,
-                                       password_prompt=unexpected_prompt)
+            secret = OneTimePassword('unused-test-only')
+            batch = SignedInDownloader(screen, downloads, threading.Event(), print, new_tab=True, secret=secret)
             with patch('hometax_desktop.launch_home', open_test_tab):
                 batch.navigate()
-            assert not prompts, 'Already logged in, no password needed'
+            assert secret.take() == '', 'Already logged in, discard unused password'
             assert screen.main.CurrentNativeWindowHandle == original_window
             assert set(screen.browser_tabs(screen.main)) > existing
             form = batch.wait(lambda p:p.selected('전자세금계산서'), 'initial selection not recognized', 5)
@@ -184,6 +193,7 @@ def check_windows(folder):
                     raise RuntimeError(f'{kind}: {state} {message} {detail}')
                 original = downloads/f'report{KINDS.index(kind)}.xlsx'
                 assert Path(message).read_bytes() == original.read_bytes()
+            assert server.requested == ['/0.xlsx','/2.xlsx','/1.xlsx','/3.xlsx'], server.requested
             print('HomeTax Chrome UIA: 4/4')
     except Exception as exc:
         import traceback
