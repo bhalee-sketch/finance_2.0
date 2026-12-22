@@ -100,6 +100,9 @@ class Screen:
         self.state = {'나의 메뉴':'menu', '합계표 조회':'form', '조회':'form', '명세서 조회':'data',
                       '파일내려받기':'popup', '엑셀':'popup', '취소':'form'}[name]
 
+    def confirm_download(self, check):
+        pytest.fail('Download has already started. Do not click a confirmation.')
+
     def selected(self, name):
         return name in self.choices.values()
 
@@ -205,17 +208,20 @@ def test_ui_separate_button_does_not_request_password_or_launch(tmp_path, monkey
             q.application().processEvents()
             time.sleep(.01)
         assert run.call_args.args[:4] == (tmp_path,2026,11,tmp_path)
-        assert run.call_args.kwargs == {'new_tab':False}
-        primary=buttons['Chrome 새 탭에서 4종 받기']
+        assert run.call_args.kwargs == {'new_tab':False, 'password_prompt':None}
+        assert 'Chrome 새 탭에서 4종 받기' not in buttons
+        assert not {'로그인 · 4종 받기','Chrome 열기 · 직접 로그인','로그인 완료 · 4종 받기'} & buttons.keys()
+        primary=buttons['홈택스 내려받기']
         assert primary.isDefault()
         primary.click()
         deadline=time.monotonic()+5
         while time.monotonic()<deadline and not primary.isEnabled():
             q.application().processEvents()
             time.sleep(.01)
-        assert run.call_count==2 and run.call_args.kwargs=={'new_tab':True}
+        assert run.call_count==2 and run.call_args.kwargs['new_tab'] is True
+        assert callable(run.call_args.kwargs['password_prompt'])
         password.assert_not_called()
-        assert signed.isEnabled() and buttons['Chrome 열기 · 직접 로그인'].isEnabled()
+        assert signed.isEnabled() and primary.isEnabled()
     finally:
         root.destroy()
 
@@ -385,3 +391,233 @@ def test_hometax_report_title_and_page_size_from_diagnostic():
 def test_report_group_captions(caption,expected):
     from hometax_controls import radio_name
     assert radio_name(expected).fullmatch(caption)
+
+
+class CertificateScreen(Screen):
+    def __init__(self, folder):
+        super().__init__(folder)
+        self.state='login'
+        self.row=object()
+        self.submits=0
+        self.confirmations=0
+        self.pending=None
+
+    def open_home(self, check):
+        check()
+        self.selected_window=True
+
+    def read(self, *, login=False):
+        return super().read()
+
+    def find(self,name,radio=False):
+        if self.state in ('login','cert-tab','launch','cert','selected'):
+            return name=={'login':'로그인','cert-tab':'공동·금융인증','launch':'공동·금융인증서'}.get(self.state)
+        return super().find(name,radio)
+
+    def click(self,name):
+        if name in ('로그인','공동·금융인증','공동·금융인증서'):
+            assert self.find(name)
+            self.actions.append(name)
+            self.state={'로그인':'cert-tab','공동·금융인증':'launch','공동·금융인증서':'cert'}[name]
+        elif name=='엑셀':
+            assert self.state=='popup' and self.pending is None
+            self.pending=self.choices['side']+self.choices['type'][2:]
+            self.actions.append(name)
+        else:
+            super().click(name)
+
+    def confirm_download(self, check):
+        check()
+        assert self.pending
+        self.confirmations+=1
+        workbook(self.folder/(self.pending+'.xlsx'),self.pending)
+        self.pending=None
+        return True
+
+    def certificate_row(self):
+        return self.row if self.state=='cert' else None
+
+    def select_certificate(self,row):
+        assert row is self.row
+        self.state='selected'
+
+    def certificate_form(self,row):
+        return self.state=='selected' and row is self.row
+
+    def submit_certificate(self,row,secret,check):
+        check()
+        assert self.certificate_form(row)
+        assert secret.take()=='test-only'
+        self.submits+=1
+        self.state='home'
+
+
+def test_login_confirm_and_save_four_month_files(tmp_path,monkeypatch):
+    monkeypatch.setattr(ht.time,'sleep',lambda seconds:None)
+    folder=tmp_path/'Downloads'
+    folder.mkdir()
+    screen=CertificateScreen(folder)
+    prompt=Mock(return_value=OneTimePassword('test-only'))
+    batch=ht.SignedInDownloader(screen,folder,threading.Event(),Mock(),new_tab=True,password_prompt=prompt)
+    rows=batch.run(tmp_path/'settings',2026,11)
+    assert [r[1] for r in rows]==['저장 완료']*4,rows
+    assert screen.actions[:5]==['로그인','공동·금융인증','공동·금융인증서','나의 메뉴','합계표 조회']
+    assert screen.submits==1 and screen.confirmations==4
+    assert screen.actions.count('엑셀')==4
+    prompt.assert_called_once_with()
+    assert prompt.return_value.take()==''
+    for kind in KINDS:
+        assert (tmp_path/'settings'/'2026'/'11월'/f'홈택스{kind}.xlsx').exists()
+    batch.run(tmp_path/'settings',2026,11)
+    prompt.assert_called_once_with()
+
+
+def test_new_tab_session_skips_prompt_and_cancel_stops_before_query(tmp_path):
+    screen=CertificateScreen(tmp_path)
+    prompt=Mock(return_value=None)
+    batch=ht.SignedInDownloader(screen,tmp_path,threading.Event(),Mock(),new_tab=True,password_prompt=prompt)
+    with pytest.raises(DownloadError,match='취소'):
+        batch.navigate()
+    assert screen.submits==0 and '조회' not in screen.actions
+    screen.state='home'
+    batch.navigate()
+    prompt.assert_called_once_with()
+
+
+def test_secure_keypad_continues_manually_without_password_or_retry(tmp_path,monkeypatch):
+    screen=CertificateScreen(tmp_path)
+    prompt=Mock()
+    def manual(row):
+        screen.state='home'
+        return False
+    screen.certificate_form=manual
+    monkeypatch.setattr(ht.time,'sleep',lambda seconds:None)
+    batch=ht.SignedInDownloader(screen,tmp_path,threading.Event(),Mock(),new_tab=True,password_prompt=prompt)
+    batch.navigate()
+    prompt.assert_not_called()
+    assert screen.submits==0 and screen.actions[-1]=='합계표 조회'
+
+
+def test_provider_errors_do_not_expose_secret_or_retry(tmp_path):
+    screen=CertificateScreen(tmp_path)
+    def reject(row,secret,check):
+        screen.state='home'  # the user finishes directly in Chrome
+        raise RuntimeError(secret.take())
+    screen.submit_certificate=Mock(side_effect=reject)
+    prompt=Mock(return_value=OneTimePassword('private-test-value'))
+    progress=Mock()
+    batch=ht.SignedInDownloader(screen,tmp_path,threading.Event(),progress,new_tab=True,password_prompt=prompt)
+    batch.navigate()
+    assert prompt.return_value.take()==''
+    assert 'private-test-value' not in str(progress.call_args_list)
+    screen.submit_certificate.assert_called_once()
+
+
+def uia_array(*nodes):
+    result=Mock(Length=len(nodes))
+    result.GetElement.side_effect=nodes.__getitem__
+    return result
+
+
+@pytest.mark.parametrize('case',['valid','security','multiple','other-host','web-copy','other-window','wrong-doc','stopped'])
+def test_only_expected_native_file_confirm(case):
+    from hometax_desktop import BUTTON, TEXT, DOCUMENT
+    screen=ChromeScreen(Mock(),Mock())
+    screen.api.CompareElements.side_effect=lambda a,b:a is b
+    screen.invoke=Mock()
+    window=screen.window=Mock(CurrentProcessId=7)
+    doc=Mock(CurrentControlType=DOCUMENT)
+    screen.document=Mock(return_value=doc if case!='wrong-doc' else Mock())
+    screen.value=Mock(return_value='https://hometax.go.kr/websquare/websquare.html')
+    def node(role,label):
+        return Mock(CurrentName=label,CurrentControlType=role,CurrentIsOffscreen=False,
+                    CurrentIsEnabled=True,CurrentProcessId=7)
+    ok,cancel=node(BUTTON,'확인'),node(BUTTON,'취소')
+    msg=node(TEXT,'파일을 받으시겠습니까?' if case!='security' else '보안 해제 후 파일을 받으시겠습니까?')
+    dlg=node(50032,('other.org' if case=='other-host' else 'hometax.go.kr')+' 내용:')
+    dlg.CurrentAriaRole='alertdialog'
+    dlg.FindAll.return_value=uia_array(msg,ok,cancel,*([node(TEXT,'추가 동의')] if case=='multiple' else []))
+    parents={ok:dlg,dlg:doc if case=='web-copy' else None if case=='other-window' else window}
+    screen.api.RawViewWalker.GetParentElement.side_effect=parents.get
+    screen.api.GetFocusedElement.return_value=ok
+    if case=='stopped':
+        with pytest.raises(DownloadError):
+            screen.confirm_download(doc,Mock(side_effect=DownloadError('중단')))
+    else:
+        assert screen.confirm_download(doc,Mock()) is (case=='valid')
+    assert screen.invoke.call_count==int(case=='valid')
+
+
+@pytest.mark.parametrize('case',['valid','other-owner','expired','duplicate','changed','unselected','unprotected','readonly'])
+def test_desktop_certificate_identity_and_protected_input(case):
+    from hometax_desktop import Page, DATA_ITEM, DOCUMENT, BUTTON, EDIT
+    from hometax_login import OWNER, EXPIRY
+    screen=Mock()
+    screen.api.CompareElements.side_effect=lambda a,b:a is b
+    screen.condition=lambda *roles:roles
+    doc=Mock(CurrentControlType=DOCUMENT)
+    owner='다른기관' if case=='other-owner' else OWNER
+    date='2025-07-02' if case=='expired' else EXPIRY
+    def row():
+        title=f'{owner} (기관) {date}'
+        node=Mock(CachedName=title,CurrentName=title,CachedControlType=DATA_ITEM,CurrentControlType=DATA_ITEM,
+                  CachedIsOffscreen=False,CurrentAriaProperties='')
+        node.FindAll.return_value=uia_array()
+        return node
+    original=row()
+    field=Mock(CurrentIsPassword=case!='unprotected',CurrentIsEnabled=True,CurrentIsOffscreen=False)
+    submit=Mock(CurrentControlType=BUTTON,CurrentIsOffscreen=False,CurrentName='확인',CurrentIsEnabled=True)
+    value=Mock(CurrentIsReadOnly=case=='readonly')
+    parent=Mock(CurrentControlType=50026)
+    parent.FindAll.side_effect=lambda scope,types:uia_array(field if EDIT in types else submit)
+    screen.api.RawViewWalker.GetParentElement.side_effect={original:parent,parent:doc}.get
+    patterns={'SelectionItem':Mock(CurrentIsSelected=case!='unselected'),'Value':value}
+    screen.pattern.side_effect=lambda node,name:patterns.get(name)
+    page=Page(screen,doc,[original,row()] if case=='duplicate' else [original])
+    secret=OneTimePassword('test-only')
+    if case=='valid':
+        page.submit_certificate(original,secret,Mock())
+        value.SetValue.assert_called_once_with('test-only')
+        screen.invoke.assert_called_once_with(submit)
+    else:
+        with pytest.raises(DownloadError):
+            page.submit_certificate(row() if case=='changed' else original,secret,Mock())
+        value.SetValue.assert_not_called()
+        screen.invoke.assert_not_called()
+
+
+def test_main_download_requests_secret_on_ui_thread_and_uses_default_folder(tmp_path,monkeypatch):
+    import time
+    import qt_ui as q
+    import hometax_ui
+    prompted=[]
+    received=[]
+    def password(window):
+        prompted.append(threading.current_thread())
+        return OneTimePassword('test-only')
+    def download(root,y,m,folder,stop,progress,*,new_tab,password_prompt):
+        secret=password_prompt()
+        received.append((new_tab,folder,secret.take()=='test-only',threading.current_thread()))
+        return [(k,'저장 완료','') for k in KINDS]
+    directory=Mock()
+    monkeypatch.setattr(hometax_ui.filedialog,'askdirectory',directory)
+    monkeypatch.setattr(hometax_ui,'ask_certificate_password',password)
+    monkeypatch.setattr(hometax_ui,'download_signed_in',download)
+    monkeypatch.setattr(hometax_ui,'downloads_folder',lambda:tmp_path)
+    root=q.Tk()
+    try:
+        hometax_ui.open_hometax(root,tmp_path,'2026',11,lambda w,x,y:w.geometry(f'{x}x{y}'),Mock())
+        window=next(w for w in root.children.values() if isinstance(w,q.Toplevel))
+        button=next(b for b in window._q.findChildren(q.W.QPushButton) if b.text()=='홈택스 내려받기')
+        button.click()
+        deadline=time.monotonic()+5
+        while time.monotonic()<deadline and not button.isEnabled():
+            q.application().processEvents()
+            time.sleep(.01)
+        assert button.isEnabled()
+        assert prompted==[threading.current_thread()]
+        assert received[0][:3]==(True,tmp_path,True)
+        assert received[0][3]!=threading.current_thread()
+        directory.assert_not_called()
+    finally:
+        root.destroy()

@@ -156,9 +156,15 @@ def check_windows(folder):
             original_window = screen.main.CurrentNativeWindowHandle
             existing = set(screen.browser_tabs(screen.main))
             assert existing, 'Chrome native tab strip not found'
-            batch = SignedInDownloader(screen, downloads, threading.Event(), print, new_tab=True)
+            prompts = []
+            def unexpected_prompt():
+                prompts.append(True)
+                return None
+            batch = SignedInDownloader(screen, downloads, threading.Event(), print, new_tab=True,
+                                       password_prompt=unexpected_prompt)
             with patch('hometax_desktop.launch_home', open_test_tab):
                 batch.navigate()
+            assert not prompts, 'Already logged in, no password needed'
             assert screen.main.CurrentNativeWindowHandle == original_window
             assert set(screen.browser_tabs(screen.main)) > existing
             form = batch.wait(lambda p:p.selected('전자세금계산서'), 'initial selection not recognized', 5)

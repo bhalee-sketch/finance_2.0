@@ -60,7 +60,8 @@ def build(version, output):
         '--add-data', f'{ROOT / "scripts" / "inspect_school.ps1"};scripts',
         '--collect-submodules', 'comtypes.tools', '--collect-submodules', 'comtypes.gen',
         '--hidden-import', 'comtypes.persist', '--hidden-import', 'comtypes.stream',
-        '--collect-data', 'playwright', '--hidden-import', 'greenlet',
+        # HomeTax runs in the user's Chrome tab through Windows UI Automation.
+        '--exclude-module', 'playwright',
     ])
     check_dir = output/'frozen'/'WorkSpaceApp'
     check = subprocess.run([str(check_dir/'WorkSpaceApp.exe'), '--check-hometax-uia'], timeout=60)

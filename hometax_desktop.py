@@ -7,14 +7,17 @@ from pathlib import Path
 import re
 import subprocess
 import time
+from urllib.parse import urlparse
 
 from hometax_controls import control_name, radio_name
-from hometax_download import HOME, DownloadError, is_hometax
+from hometax_login import certificate_flags
+from hometax_download import HOME, DownloadError, download_dialog, is_hometax
 
 # Windows SDK UIAutomationClient.h
 CHILDREN, DESCENDANTS = 2, 4
 CONTROL_TYPE, NAME, ENABLED, OFFSCREEN = 30003, 30005, 30010, 30022
 BUTTON, COMBO, LINK, ITEM, MENU_ITEM, RADIO, TEXT, DOCUMENT = 50000, 50003, 50005, 50007, 50011, 50013, 50020, 50030
+CHECKBOX, EDIT, DATA_ITEM = 50002, 50004, 50029
 TAB_LIST, TAB_ITEM, TREE_ITEM = 50018, 50019, 50024
 ACTIONS = (BUTTON, LINK, MENU_ITEM, TAB_ITEM, TREE_ITEM)
 PATTERNS = {'Invoke':10000, 'Value':10002, 'ExpandCollapse':10005,
@@ -103,6 +106,7 @@ class ChromeScreen:
             self.cache.AddProperty(prop)
         self.document_type = self.condition(DOCUMENT)
         self.controls = self.condition(*ACTIONS, COMBO, RADIO, TEXT)
+        self.login_controls = self.condition(*ACTIONS, COMBO, RADIO, TEXT, DATA_ITEM)
 
     def condition(self, *types):
         conditions = [self.api.CreatePropertyCondition(CONTROL_TYPE, t) for t in types]
@@ -224,7 +228,7 @@ class ChromeScreen:
             if login:
                 return None  # wait through manual login redirects without interacting
             raise DownloadError('홈택스 탭이 변경되었거나 화면을 확인할 수 없습니다.')
-        nodes = doc.FindAllBuildCache(DESCENDANTS, self.controls, self.cache)
+        nodes = doc.FindAllBuildCache(DESCENDANTS, self.login_controls if login else self.controls, self.cache)
         return Page(self, doc, list(elements(nodes)))
 
     def guard(self, doc, node):
@@ -254,6 +258,64 @@ class ChromeScreen:
             return
         raise DownloadError('Chrome에서 해당 버튼을 직접 눌러 주세요.')
 
+    def confirm_download(self, doc, check):
+        """Only Chrome's native file confirmation for the document that requested Excel."""
+        self.check_tab()
+        focus = self.api.GetFocusedElement()
+        if (not focus or focus.CurrentProcessId != self.window.CurrentProcessId
+                or focus.CurrentControlType != BUTTON or focus.CurrentName not in ('확인', 'OK')
+                or focus.CurrentIsOffscreen or not focus.CurrentIsEnabled):
+            return False
+        current = self.document(self.window)
+        if not current or not self.api.CompareElements(current, doc):
+            return False
+        host = urlparse(self.value(current)).hostname
+        titles = {host+'내용:', host+'내용：', host+'says', host+'says:'}
+        # A web page can imitate a dialog. Never accept a button below a Document,
+        # even if the message and the apparent site name are correct.
+        node = focus
+        dialog = None
+        for _ in range(30):
+            node = self.api.RawViewWalker.GetParentElement(node)
+            if not node or node.CurrentControlType == DOCUMENT:
+                return False
+            if self.api.CompareElements(node, self.window):
+                break
+            if dialog is None and (compact(node.CurrentName) in titles
+                                   or node.CurrentAriaRole in ('dialog', 'alertdialog')):
+                dialog = node
+            # Chrome can expose the native prompt as a separate owned window.
+            if (dialog is not None and node.CurrentClassName in ('Chrome_WidgetWin_0', 'Chrome_WidgetWin_1')
+                    and node.CurrentNativeWindowHandle and node.CurrentProcessId == self.window.CurrentProcessId):
+                owner = ctypes.windll.user32.GetWindow
+                owner.restype = wt.HWND
+                if owner(wt.HWND(node.CurrentNativeWindowHandle), 4) == self.window.CurrentNativeWindowHandle:
+                    break
+        else:
+            return False
+        if not dialog:
+            return False
+        children = dialog.FindAll(DESCENDANTS, self.condition(TEXT, BUTTON, EDIT, CHECKBOX))
+        visible = [n for n in elements(children) if not n.CurrentIsOffscreen]
+        if any(n.CurrentControlType in (EDIT, CHECKBOX) for n in visible):
+            return False
+        buttons = [n for n in visible if n.CurrentControlType == BUTTON]
+        labels = [compact(n.CurrentName) for n in visible if n.CurrentControlType == TEXT and n.CurrentName]
+        if compact(dialog.CurrentName) not in titles and not titles.intersection(labels):
+            return False
+        messages = [label for label in labels if label not in titles]
+        if len(messages) != 1 or not download_dialog('confirm', messages[0]):
+            return False
+        if (len(buttons) != 2 or not any(b.CurrentName in ('취소', 'Cancel') for b in buttons)
+                or not any(self.api.CompareElements(focus, b) for b in buttons)):
+            return False
+        check()
+        self.check_tab()
+        if not self.api.CompareElements(focus, self.api.GetFocusedElement()):
+            return False
+        self.invoke(focus)
+        return True
+
 
 class Page:
     def __init__(self, screen, doc, nodes):
@@ -276,6 +338,94 @@ class Page:
                     self.period_boxes.append(entry)
         self.report_titles = set(re.findall(
             r'(전자세금계산서|전자계산서)합계표조회[(（](매출|매입)[)）]', compact(self.text)))
+
+    def certificate_row(self):
+        """Find one visible certificate row, without matching dates elsewhere on the page."""
+        rows = []
+        for cell in self.nodes:
+            if (cell.CachedControlType not in (TEXT, DATA_ITEM) or cell.CachedIsOffscreen
+                    or not certificate_flags(cell.CachedName or '')['expiry_matches']):
+                continue
+            row = cell
+            while row and row.CurrentControlType != DOCUMENT:
+                if row.CurrentControlType == DATA_ITEM or row.CurrentAriaRole == 'row':
+                    if not any(self.screen.api.CompareElements(r, row) for r in rows):
+                        texts = row.FindAll(DESCENDANTS, self.screen.condition(TEXT))
+                        label = ' '.join([row.CurrentName or ''] + [n.CurrentName or '' for n in elements(texts)])
+                        if all(certificate_flags(label).values()):
+                            rows.append(row)
+                    break
+                row = self.screen.api.RawViewWalker.GetParentElement(row)
+        if len(rows) > 1:
+            raise DownloadError('일치하는 인증서가 여러 개입니다. Chrome에서 직접 선택해 주세요.')
+        return rows[0] if rows else None
+
+    def select_certificate(self, row):
+        self.screen.guard(self.doc, row)
+        selection = self.screen.pattern(row, 'SelectionItem')
+        if selection:
+            if not selection.CurrentIsSelected:
+                selection.Select()
+        else:
+            self.screen.invoke(row)
+
+    def certificate_form(self, expected_row):
+        row = self.certificate_row()
+        if row is None or not self.screen.api.CompareElements(row, expected_row):
+            return None
+        # Only use a protected edit and a single confirm in the same certificate
+        # container. Never type via the keyboard or copy a secret to the clipboard.
+        selection = self.screen.pattern(row, 'SelectionItem')
+        selected = (selection and selection.CurrentIsSelected or
+                    'selected=true' in (row.CurrentAriaProperties or '').split(';'))
+        if not selected:
+            legacy = self.screen.pattern(row, 'LegacyIAccessible')
+            selected = legacy and legacy.CurrentState & 2  # STATE_SYSTEM_SELECTED
+        if not selected:
+            return None
+        parent = self.screen.api.RawViewWalker.GetParentElement(row)
+        while parent and parent.CurrentControlType != DOCUMENT:
+            edits = parent.FindAll(DESCENDANTS, self.screen.condition(EDIT))
+            fields = [n for n in elements(edits) if n.CurrentIsPassword and not n.CurrentIsOffscreen]
+            if fields:
+                if len(fields) != 1 or not fields[0].CurrentIsEnabled:
+                    return None
+                buttons = parent.FindAll(DESCENDANTS, self.screen.condition(BUTTON, LINK))
+                submit = [n for n in elements(buttons) if not n.CurrentIsOffscreen
+                          and compact(n.CurrentName) == '확인']
+                if len(submit) != 1:
+                    return None
+                field = fields[0]
+                for node in (row, field, submit[0]):
+                    self.screen.guard(self.doc, node)
+                value = self.screen.pattern(field, 'Value')
+                if not value or value.CurrentIsReadOnly:
+                    return None
+                return field, value, submit[0]
+            parent = self.screen.api.RawViewWalker.GetParentElement(parent)
+        return None
+
+    def submit_certificate(self, row, secret, check):
+        form = self.certificate_form(row)
+        if not form:
+            raise DownloadError('지정 인증서 또는 입력 화면이 변경되었습니다.')
+        field, value, submit = form
+        check()
+        self.screen.guard(self.doc, field)
+        try:
+            value.SetValue(secret.take())
+            check()
+            self.screen.guard(self.doc, submit)
+            if not submit.CurrentIsEnabled:
+                raise DownloadError('인증서 확인 버튼이 비활성 상태입니다.')
+            self.screen.invoke(submit)
+        except Exception:
+            try:
+                self.screen.guard(self.doc, field)
+                value.SetValue('')
+            except Exception:
+                pass  # The certificate dialog may already have closed.
+            raise
 
     def option_label(self, node):
         """WebSquare may expose the radio's text in a separate accessibility element."""
@@ -308,7 +458,7 @@ class Page:
                        and n.CachedIsEnabled and pattern.fullmatch(n.CachedName or '')]
         visible = [n for n in matches if not n.CachedIsOffscreen]
         # 접힌 메뉴의 숨은 링크를 실행하지 않는다.
-        if name in ('나의 메뉴', '합계표 조회'):
+        if name in ('나의 메뉴', '합계표 조회', '로그인', '공동·금융인증', '공동·금융인증서', '하드디스크 이동식'):
             return visible
         return visible or matches
 
@@ -332,6 +482,9 @@ class Page:
                 selection.Select()
                 return
         self.screen.invoke(node)
+
+    def confirm_download(self, check):
+        return self.screen.confirm_download(self.doc, check)
 
     def selected(self, name):
         node = self.find(name, True)

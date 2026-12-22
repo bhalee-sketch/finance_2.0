@@ -1,4 +1,4 @@
-"""사용자가 이미 로그인한 Chrome에서 합계표 4종 받기. 브라우저 설정은 변경하지 않는다."""
+"""사용 중인 Chrome 새 탭 또는 로그인된 홈택스에서 합계표 4종 받기."""
 import os
 import json
 from pathlib import Path
@@ -14,6 +14,10 @@ from verifier import excel_rows
 
 EXCEL = {'.xls', '.xlsx', '.xlsm'}
 POPUP = '내려받기파일종류선택'
+
+
+class LoginCancelled(DownloadError):
+    pass
 
 
 def downloads_folder():
@@ -33,12 +37,24 @@ def snapshot(folder):
     return {p for p in folder.iterdir() if p.suffix.lower() in EXCEL | {'.crdownload'}}
 
 
-def receive(folder, before, staging, kind, check, timeout=100):
+def receive(folder, before, staging, kind, check, timeout=100, *, confirm=None):
     deadline = time.monotonic()+timeout
+    confirm_until = time.monotonic()+15
     previous = None
     while time.monotonic() < deadline:
         check()
         new = snapshot(folder) - before
+        if new or time.monotonic() >= confirm_until:
+            confirm = None
+        if confirm:
+            try:
+                if confirm(check):
+                    confirm = None
+            except Exception as exc:
+                # The user may already have closed the native dialog.
+                if getattr(exc, 'hresult', None) not in (-2147220991, -2147417848):
+                    raise
+                confirm = None
         files = [p for p in new if p.suffix.lower() in EXCEL]
         if len(files) > 1:
             raise DownloadError('새 Excel 파일이 여러 개입니다. 다른 내려받기를 마치고 다시 시도하세요.')
@@ -61,7 +77,7 @@ def receive(folder, before, staging, kind, check, timeout=100):
         else:
             previous = None
         time.sleep(.4)
-    raise DownloadError('새 파일을 확인하지 못했습니다. Chrome의 여러 파일 다운로드 요청과 저장 폴더를 확인하고 다시 실행하세요.')
+    raise DownloadError('새 파일을 찾지 못했습니다. Chrome의 파일 수신 확인창과 여러 파일 다운로드 권한, 원본 저장 위치를 확인하세요.')
 
 
 def verify_report(path, original_name, kind, total, year, month):
@@ -99,11 +115,12 @@ def popup_total(page):
 
 
 class SignedInDownloader(DownloadBatch):
-    def __init__(self, screen, folder, stop, progress, *, new_tab=False):
+    def __init__(self, screen, folder, stop, progress, *, new_tab=False, password_prompt=None):
         super().__init__(stop, progress)
         self.screen = screen
         self.folder = Path(folder)
         self.new_tab = new_tab
+        self.password_prompt = password_prompt
         self.started = False
         self.last_page = None
 
@@ -148,16 +165,73 @@ class SignedInDownloader(DownloadBatch):
                 and (page.find('매입', True) or page.find('매출', True))
                 and page.find('조회'))
 
+    def certificate_login(self):
+        """Run each login action at most once. Secure keypads remain under user control."""
+        actions = ('하드디스크 이동식', '공동·금융인증서', '공동·금융인증', '로그인')
+        remaining = actions
+        while True:
+            self.step('홈택스 로그인 및 공동인증서 확인')
+            def ready(page):
+                return (page.find('로그아웃') or page.certificate_row() is not None
+                        or any(page.find(name) for name in remaining))
+            page = self.wait(ready, '로그인 메뉴 또는 지정 인증서를 찾지 못했습니다.', 15, login=True)
+            if page.find('로그아웃'):
+                return
+            row = page.certificate_row()
+            if row is not None:
+                break
+            name = next(name for name in remaining if page.find(name))
+            self.step(name+' 열기')
+            page.click(name)
+            remaining = actions[:actions.index(name)]
+
+        self.step('지정 공동인증서 선택')
+        page.select_certificate(row)
+
+        page = self.wait(lambda p:p.find('로그아웃') or p.certificate_form(row),
+                         '인증서 선택 또는 비밀번호 입력칸을 확인할 수 없습니다.', 6, login=True)
+        if page.find('로그아웃'):
+            return
+        self.step('공동인증서 비밀번호 입력 대기')
+        secret = self.password_prompt()
+        if secret is None:
+            raise LoginCancelled('공동인증서 로그인을 취소했습니다.')
+        try:
+            self.check()
+            current = self.screen.read(login=True)
+            if current and current.find('로그아웃'):
+                return
+            self.step('공동인증서 로그인')
+            if current is None:
+                raise DownloadError('인증서 화면이 변경되었습니다.')
+            current.submit_certificate(row, secret, self.check)
+        finally:
+            secret.clear()
+
+    def login_new_tab(self):
+        self.step('Chrome 새 탭에서 홈택스 여는 중')
+        self.screen.open_home(self.check)
+        message = '로그인 확인 중 · 추가 인증이나 사업자 선택이 필요하면 Chrome에서 완료하세요'
+        if self.password_prompt:
+            try:
+                self.certificate_login()
+            except LoginCancelled:
+                raise
+            except DownloadError as exc:
+                message = str(exc)+' Chrome에서 직접 로그인하면 이어서 받습니다'
+            except Exception:
+                # UIA errors may include input arguments. Never display them or retry credentials.
+                message = '자동 입력을 진행할 수 없습니다. Chrome에서 직접 로그인하면 이어서 받습니다'
+        self.step(message)
+        self.wait(lambda p:p.find('로그아웃'), '로그인 대기 시간이 지났습니다. 로그인 후 열린 탭에서 다시 시작하세요.',
+                  300, login=True)
+
     def navigate(self):
         if self.started:
             self.wait(self.form, '홈택스 합계표 조회 화면을 확인하세요.')
             return
         if self.new_tab:
-            self.step('Chrome 새 탭에서 홈택스 여는 중')
-            self.screen.open_home(self.check)
-            self.step('홈택스 로그인 확인 중 · 로그인이 필요하면 새 탭에서 로그인하고 사업자를 선택하세요')
-            self.wait(lambda p:p.find('로그아웃'), '로그인 대기 시간이 지났습니다. 로그인 후 열린 탭에서 다시 시작하세요.',
-                      300, login=True)
+            self.login_new_tab()
         else:
             self.step('로그인된 홈택스 확인')
             self.screen.select_window()
@@ -200,19 +274,24 @@ class SignedInDownloader(DownloadBatch):
         self.step(kind+' 거래기간 확인')
         page = self.wait(lambda p:p.find('명세서 조회') and period_visible(p.text, year, month) and matches(p),
                          '선택한 거래기간과 명세서 조회 버튼을 확인할 수 없습니다.', 30)
-        page.click('명세서 조회')
         self.step(kind+' 명세서 조회')
+        page.click('명세서 조회')
+        self.step(kind+' 파일내려받기')
         self.wait(lambda p:p.find('파일내려받기'), '파일내려받기 버튼을 확인하세요.').click('파일내려받기')
+        self.step(kind+' 파일 종류 선택 창 대기')
         page = self.wait(lambda p:POPUP in compact(p.text) and p.find('엑셀'),
                          '파일 종류 선택 창을 확인하세요.')
+        self.step(kind+' 엑셀 다운로드 범위 확인')
         total = popup_total(page)
-        self.step(kind+' 엑셀 받기 · 홈택스의 여러 파일 다운로드 요청이 뜨면 직접 확인하세요')
+        self.step(kind+' 엑셀 받기')
         before = snapshot(self.folder)
         if any(p.suffix.lower()=='.crdownload' for p in before):
             raise DownloadError('진행 중인 Chrome 다운로드를 마친 뒤 다시 시도하세요.')
         self.check()
         page.click('엑셀')
-        target, original_name = receive(self.folder, before, staging, kind, self.check)
+        self.step(kind+' 파일 수신 대기 · 확인창이 남아 있거나 여러 파일 권한 요청이 뜨면 Chrome에서 직접 확인하세요')
+        target, original_name = receive(self.folder, before, staging, kind, self.check,
+                                        confirm=page.confirm_download)
         self.step(kind+' 자료 검증')
         verify_report(target, original_name, kind, total, year, month)
         return target
@@ -223,8 +302,9 @@ class SignedInDownloader(DownloadBatch):
             page.click('취소')
 
 
-def download_signed_in(root, year, month, folder, stop, progress, *, new_tab=True):
+def download_signed_in(root, year, month, folder, stop, progress, *, new_tab=True, password_prompt=None):
     if not Path(folder).is_dir():
-        raise DownloadError('Chrome에 설정된 다운로드 폴더를 선택하세요.')
+        raise DownloadError('기본 다운로드 폴더가 없습니다. ‘Chrome 원본 위치 변경’에서 Chrome이 파일을 받는 폴더를 지정하세요.')
     with desktop() as screen:
-        return SignedInDownloader(screen, folder, stop, progress, new_tab=new_tab).run(root, year, month)
+        return SignedInDownloader(screen, folder, stop, progress, new_tab=new_tab,
+                                  password_prompt=password_prompt).run(root, year, month)
