@@ -329,34 +329,39 @@ class ChromeScreen:
         self.check_tab()
         focus = self.api.GetFocusedElement()
         if (not focus or focus.CurrentProcessId != self.window.CurrentProcessId
-                or focus.CurrentControlType != BUTTON or focus.CurrentName not in ('확인', 'OK')
                 or focus.CurrentIsOffscreen or not focus.CurrentIsEnabled):
             return False
         current = self.document(self.window)
         if not current or not self.api.CompareElements(current, doc):
             return False
-        host = urlparse(self.value(current)).hostname
-        titles = {host+'내용:', host+'내용：', host+'says', host+'says:'}
-        # A web page can imitate a dialog. Never accept a button below a Document,
-        # even if the message and the apparent site name are correct.
+        address = self.value(current)
+        if not is_hometax(address):
+            return False
+        host = urlparse(address).hostname
+        # Chrome may omit the www prefix, protocol, or trailing colon.
+        titles = {prefix+name+suffix for name in (host, host.removeprefix('www.'))
+                  for prefix in ('', 'https://')
+                  for suffix in ('내용', '내용:', '내용：', 'says', 'says:')}
+        # The browser can focus the alert itself or a text node instead of OK.
+        # Verify ancestry all the way to this window before reading any buttons.
         node = focus
         dialog = None
         for _ in range(30):
-            node = self.api.RawViewWalker.GetParentElement(node)
             if not node or node.CurrentControlType == DOCUMENT:
                 return False
             if self.api.CompareElements(node, self.window):
                 break
-            if dialog is None and (compact(node.CurrentName) in titles
-                                   or node.CurrentAriaRole in ('dialog', 'alertdialog')):
+            if (dialog is None and node.CurrentControlType not in (TEXT, BUTTON)
+                    and (compact(node.CurrentName) in titles
+                         or node.CurrentAriaRole in ('dialog', 'alertdialog'))):
                 dialog = node
-            # Chrome can expose the native prompt as a separate owned window.
             if (dialog is not None and node.CurrentClassName in ('Chrome_WidgetWin_0', 'Chrome_WidgetWin_1')
                     and node.CurrentNativeWindowHandle and node.CurrentProcessId == self.window.CurrentProcessId):
                 owner = ctypes.windll.user32.GetWindow
                 owner.restype = wt.HWND
                 if owner(wt.HWND(node.CurrentNativeWindowHandle), 4) == self.window.CurrentNativeWindowHandle:
                     break
+            node = self.api.RawViewWalker.GetParentElement(node)
         else:
             return False
         if not dialog:
@@ -372,14 +377,19 @@ class ChromeScreen:
         messages = [label for label in labels if label not in titles]
         if len(messages) != 1 or not download_dialog('confirm', messages[0]):
             return False
-        if (len(buttons) != 2 or not any(b.CurrentName in ('취소', 'Cancel') for b in buttons)
-                or not any(self.api.CompareElements(focus, b) for b in buttons)):
+        ok = [b for b in buttons if b.CurrentName in ('확인', 'OK') and b.CurrentIsEnabled]
+        if (len(buttons) != 2 or len(ok) != 1 or not any(b.CurrentName in ('취소', 'Cancel') for b in buttons)
+                or ok[0].CurrentProcessId != self.window.CurrentProcessId):
+            return False
+        if focus.CurrentControlType == BUTTON and not self.api.CompareElements(focus, ok[0]):
             return False
         check()
         self.check_tab()
-        if not self.api.CompareElements(focus, self.api.GetFocusedElement()):
+        latest = self.document(self.window)
+        if (not latest or not self.api.CompareElements(latest, doc) or self.value(latest) != address
+                or not self.api.CompareElements(focus, self.api.GetFocusedElement())):
             return False
-        self.invoke(focus)
+        self.invoke(ok[0])
         return True
 
 

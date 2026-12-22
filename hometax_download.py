@@ -15,6 +15,8 @@ MENU='나의 메뉴 → 합계표 조회'
 # The verification table has its own order. Keep each HomeTax category open for both sides.
 DOWNLOAD_ORDER=('매입세금계산서','매출세금계산서','매입계산서','매출계산서')
 
+READY_STATES=('저장 완료','기존 파일 유지','저장 완료·원본 유지')
+
 class DownloadError(ValueError):pass
 
 
@@ -104,24 +106,29 @@ class DownloadBatch:
         stage=year_folder(root,year)/'홈택스확인대기'/datetime.now().strftime('%Y%m%d_%H%M%S_%f')
         stage.mkdir(parents=True,exist_ok=True)
         for kind in DOWNLOAD_ORDER:
-            saved=None
+            saved=None;state=''
             try:
                 self.step(f'{kind} 기존 파일 확인')
                 self.check();existing=existing_files(folder,kind)
                 if len(existing)>1:raise DownloadError('같은 종류의 기존 파일이 여러 개입니다. 월 폴더를 정리하세요.')
                 if existing:
                     validate_excel(existing[0],kind);out.append((kind,'기존 파일 유지',str(existing[0])));continue
-                source=self.download_one(year,month,kind,stage)
+                source,original=self.download_one(year,month,kind,stage)
                 self.step('검증 파일 월 폴더 저장')
-                target=install_file(source,root,year,month,kind);source.unlink();saved=target
+                saved=install_file(source,root,year,month,kind)
+                source.unlink()
+                state='저장 완료'
+                if original is not None and not original.finish_move(saved):
+                    state='저장 완료·원본 유지'
                 self.step('완료된 다운로드 팝업 닫기')
                 self.close_download_popup()
-                out.append((kind,'저장 완료',str(target)))
+                out.append((kind,state,str(saved)))
             except Exception as e:
                 message=self.failure_message(e)
                 diagnostic=self.save_diagnostic(stage,e)
                 if diagnostic:message+=f" / 진단: {diagnostic}"
-                out.append((kind,'저장 완료·중단' if saved else '중단',(str(saved)+' / ' if saved else '')+message));break
+                if saved and not state:state='저장 완료'
+                out.append((kind,state+'·중단' if saved else '중단',(str(saved)+' / ' if saved else '')+message));break
         attempted={r[0] for r in out}
         out.extend((k,'미실행','앞 단계 확인 후 다시 시도하세요.') for k in DOWNLOAD_ORDER if k not in attempted)
         if not any(stage.iterdir()):stage.rmdir()
@@ -363,7 +370,7 @@ class BrowserDownloader(DownloadBatch):
             if download.failure():raise DownloadError('Chrome의 파일 다운로드가 실패했습니다.')
             self.step('다운로드 파일 양식 및 건수 검증')
             if validate_excel(target,kind)!=total:raise DownloadError('다운로드한 명세 행 수와 화면의 전체 건수가 다릅니다. 확인대기 파일을 확인하세요.')
-            return target
+            return target,None
         finally:self.waiting=False
     def close_download_popup(self):
         # 성공한 다운로드 팝업만 닫는다. 사이트가 자동으로 닫았다면 생략.

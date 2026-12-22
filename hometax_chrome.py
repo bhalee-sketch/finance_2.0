@@ -6,6 +6,7 @@ import re
 import shutil
 import time
 from contextlib import closing
+from dataclasses import dataclass
 from itertools import islice
 
 from hometax_controls import PARTNER_NUMBERS
@@ -34,6 +35,49 @@ def snapshot(folder):
     return {p for p in folder.iterdir() if p.suffix.lower() in EXCEL | {'.crdownload'}}
 
 
+@dataclass(frozen=True)
+class ChromeOriginal:
+    path: Path
+    device: int
+    inode: int
+    size: int
+    modified_ns: int
+    changed_ns: int
+
+    @classmethod
+    def capture(cls, path):
+        if path.is_symlink() or not path.is_file():
+            raise DownloadError('일반 파일이 아닌 다운로드는 사용할 수 없습니다.')
+        stat = path.stat()
+        return cls(path, stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+
+    def finish_move(self, target):
+        """Only retire the new Chrome file after a byte-for-byte verified monthly save."""
+        for attempt in range(5):
+            try:
+                if (self != self.capture(self.path) or target.is_symlink()
+                        or not target.is_file() or self.path.samefile(target)):
+                    return False
+                saved = self.capture(target)
+                with self.path.open('rb') as src, target.open('rb') as dst:
+                    while chunk := src.read(1024 * 1024):
+                        if dst.read(len(chunk)) != chunk:
+                            return False
+                    if dst.read(1):
+                        return False
+                if saved != self.capture(target) or self != self.capture(self.path):
+                    return False
+                self.path.unlink()
+                return True
+            except PermissionError:
+                # Chrome or a virus scanner may briefly hold the download open on Windows.
+                if attempt < 4:
+                    time.sleep(.25)
+            except (OSError, DownloadError):
+                return False
+        return False
+
+
 def receive(folder, before, staging, kind, check, timeout=100, *, confirm=None):
     deadline = time.monotonic()+timeout
     confirm_until = time.monotonic()+15
@@ -57,20 +101,16 @@ def receive(folder, before, staging, kind, check, timeout=100, *, confirm=None):
             raise DownloadError('새 Excel 파일이 여러 개입니다. 다른 내려받기를 마치고 다시 시도하세요.')
         if len(new) == len(files) == 1:
             source = files[0]
-            if source.is_symlink() or not source.is_file():
-                raise DownloadError('일반 파일이 아닌 다운로드는 사용할 수 없습니다.')
-            stat = source.stat()
-            signature = (source, stat.st_size, stat.st_mtime_ns, stat.st_ino)
-            if stat.st_size and previous == signature:
+            original = ChromeOriginal.capture(source)
+            if original.size and previous == original:
                 target = staging/(kind + source.suffix.lower())
                 with source.open('rb') as src, target.open('xb') as dst:
                     shutil.copyfileobj(src, dst)
-                stat = source.stat()
-                if (signature != (source, stat.st_size, stat.st_mtime_ns, stat.st_ino)
+                if (original != ChromeOriginal.capture(source)
                         or snapshot(folder)-before != {source}):
                     raise DownloadError('다운로드 파일이 변경되었습니다. Chrome에서 파일을 확인하세요.')
-                return target, source.stem
-            previous = signature
+                return target, original
+            previous = original
         else:
             previous = None
         time.sleep(.4)
@@ -350,11 +390,11 @@ class SignedInDownloader(DownloadBatch):
         self.check()
         page.click('엑셀')
         self.step(kind+' 파일 수신 대기 · 확인창이 남아 있거나 여러 파일 권한 요청이 뜨면 Chrome에서 직접 확인하세요')
-        target, original_name = receive(self.folder, before, staging, kind, self.check,
-                                        confirm=page.confirm_download)
+        target, original = receive(self.folder, before, staging, kind, self.check,
+                                   confirm=page.confirm_download)
         self.step(kind+' 자료 검증')
-        verify_report(target, original_name, kind, total, year, month)
-        return target
+        verify_report(target, original.path.stem, kind, total, year, month)
+        return target, original
 
     def close_download_popup(self):
         page = self.wait(lambda p:True, '내려받기 창을 확인하세요.', 8)

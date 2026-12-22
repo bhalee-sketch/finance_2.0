@@ -126,6 +126,7 @@ def serve_fixture(folder):
             self.wfile.write(data)
     server = ThreadingHTTPServer(('127.0.0.1', 0),Handler)
     server.requested = []
+    server.files = files
     threading.Thread(target=server.serve_forever, daemon=True).start()
     return server
 
@@ -195,8 +196,9 @@ def check_windows(folder):
                     info = next((folder/'settings').rglob('화면진단.json'), None)
                     detail = json.loads(info.read_text(encoding='utf-8')) if info else {}
                     raise RuntimeError(f'{kind}: {state} {message} {detail}')
-                original = downloads/f'report{KINDS.index(kind)}.xlsx'
-                assert Path(message).read_bytes() == original.read_bytes()
+                assert Path(message) == folder/'settings'/'2026'/'11월'/f'홈택스{kind}.xlsx'
+                assert Path(message).read_bytes() == server.files[f'/{KINDS.index(kind)}.xlsx']
+            assert not list(downloads.glob('*.xlsx'))
             assert server.requested == ['/0.xlsx','/2.xlsx','/1.xlsx','/3.xlsx'], server.requested
             print('HomeTax Chrome UIA: 4/4')
     except Exception as exc:

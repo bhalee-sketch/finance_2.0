@@ -59,4 +59,5 @@ def close_notices(page):
 
 def successful_downloads(rows):
     from verifier import KINDS
-    return len(rows)==len(KINDS) and {r[0] for r in rows}==set(KINDS) and all(r[1] in ('저장 완료','기존 파일 유지') for r in rows)
+    from hometax_download import READY_STATES
+    return len(rows)==len(KINDS) and {r[0] for r in rows}==set(KINDS) and all(r[1] in READY_STATES for r in rows)

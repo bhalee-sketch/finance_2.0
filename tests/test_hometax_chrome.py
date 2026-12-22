@@ -133,12 +133,22 @@ class Screen:
         self.periods[unit] = number
 
 
-def test_signed_in_home_to_four_validated_copies(tmp_path, monkeypatch):
+def test_signed_in_home_to_four_validated_moves(tmp_path, monkeypatch):
     folder = tmp_path/'Downloads'
     folder.mkdir()
-    previous = folder/'기존자료.xlsx'
+    previous = folder/'매입명세서목록(1~1).xlsx'
     previous.write_bytes(b'keep')
-    screen = Screen(folder)
+    contents = {}
+    class ChromeNames(Screen):
+        def click(self, name):
+            super().click(name)
+            if name == '엑셀':
+                kind = self.choices['side']+self.choices['type'][2:]
+                path = self.folder/(kind+'.xlsx')
+                contents[kind] = path.read_bytes()
+                # Tax and non-tax reports may reuse the same Chrome download name.
+                path.rename(self.folder/(kind[:2]+'명세서목록(1~1) (1).xlsx'))
+    screen = ChromeNames(folder)
     monkeypatch.setattr(ht.time,'sleep',lambda seconds:None)
     worker = ht.SignedInDownloader(screen,folder,threading.Event(),Mock())
     root = tmp_path/'taxinvoice'
@@ -147,11 +157,73 @@ def test_signed_in_home_to_four_validated_copies(tmp_path, monkeypatch):
     assert screen.actions[:2] == ['나의 메뉴','합계표 조회']
     assert screen.actions.count('엑셀') == 4
     for kind in KINDS:
-        assert (root/'2026'/'11월'/f'홈택스{kind}.xlsx').read_bytes() == (folder/(kind+'.xlsx')).read_bytes()
+        assert (root/'2026'/'11월'/f'홈택스{kind}.xlsx').read_bytes() == contents[kind]
+    assert list(folder.iterdir()) == [previous]
     assert previous.read_bytes() == b'keep'
     result = worker.run(root,2026,11)
     assert [r[1] for r in result] == ['기존 파일 유지']*4
     assert screen.actions.count('엑셀') == 4
+
+
+@pytest.mark.parametrize('failure',['validation','install','conflict'])
+def test_download_retained_when_validation_or_install_fails(tmp_path,monkeypatch,failure):
+    import hometax_download as batch
+    folder=tmp_path/'Downloads'
+    folder.mkdir()
+    monkeypatch.setattr(ht.time,'sleep',lambda seconds:None)
+    first=batch.DOWNLOAD_ORDER[0]
+    root=tmp_path/'taxinvoice'
+    destination=root/'2026'/'11월'/f'홈택스{first}.xlsx'
+    if failure=='validation':
+        monkeypatch.setattr(ht,'popup_total',lambda page:2)
+    elif failure=='install':
+        monkeypatch.setattr(batch,'install_file',Mock(side_effect=OSError()))
+    else:
+        install=batch.install_file
+        def conflict(*args):
+            destination.parent.mkdir(parents=True)
+            destination.write_bytes(b'existing')
+            return install(*args)
+        monkeypatch.setattr(batch,'install_file',conflict)
+    rows=ht.SignedInDownloader(Screen(folder),folder,threading.Event(),Mock()).run(root,2026,11)
+    assert rows[0][1]=='중단'
+    ht.verify_report(folder/(first+'.xlsx'),first,first,1,2026,11)
+    if failure=='conflict':
+        assert destination.read_bytes()==b'existing'
+    else:
+        assert not destination.exists()
+
+
+@pytest.mark.parametrize('case',['replaced','different','locked','temporary_lock','same_path'])
+def test_move_only_removes_exact_original_after_verified_save(tmp_path,monkeypatch,case):
+    source=tmp_path/'매출명세서목록(1~1).xls'
+    target=tmp_path/'홈택스매출계산서.xls'
+    source.write_bytes(b'report')
+    original=ht.ChromeOriginal.capture(source)
+    target.write_bytes(b'report')
+    if case=='replaced':
+        source.rename(tmp_path/'other.xls')
+        source.write_bytes(b'report')
+    elif case=='different':
+        target.write_bytes(b'broken')
+    elif case=='same_path':
+        target=source
+    else:
+        monkeypatch.setattr(ht.time,'sleep',lambda seconds:None)
+        unlink=ht.Path.unlink
+        attempts=[]
+        def locked(path):
+            attempts.append(path)
+            if len(attempts)==1 or case=='locked':
+                raise PermissionError()
+            unlink(path)
+        monkeypatch.setattr(ht.Path,'unlink',locked)
+    assert original.finish_move(target) == (case=='temporary_lock')
+    assert target.exists()
+    if case=='temporary_lock':
+        assert not source.exists()
+    else:
+        assert source.read_bytes()==b'report'
 
 
 def test_screen_rejects_untrusted_document_and_ambiguous_windows(monkeypatch):
@@ -531,7 +603,8 @@ def uia_array(*nodes):
     return result
 
 
-@pytest.mark.parametrize('case',['valid','security','multiple','other-host','web-copy','other-window','wrong-doc','stopped'])
+@pytest.mark.parametrize('case',['valid','dialog-focus','text-focus','short-origin','cancel-focus',
+                                  'security','multiple','other-host','web-copy','other-window','wrong-doc','stopped'])
 def test_only_expected_native_file_confirm(case):
     from hometax_desktop import BUTTON, TEXT, DOCUMENT
     screen=ChromeScreen(Mock(),Mock())
@@ -549,15 +622,20 @@ def test_only_expected_native_file_confirm(case):
     dlg=node(50032,('other.org' if case=='other-host' else 'hometax.go.kr')+' 내용:')
     dlg.CurrentAriaRole='alertdialog'
     dlg.FindAll.return_value=uia_array(msg,ok,cancel,*([node(TEXT,'추가 동의')] if case=='multiple' else []))
-    parents={ok:dlg,dlg:doc if case=='web-copy' else None if case=='other-window' else window}
+    if case=='short-origin':
+        screen.value.return_value='https://www.hometax.go.kr/'
+        dlg.CurrentName='hometax.go.kr 내용'
+    parents={ok:dlg,msg:dlg,cancel:dlg,dlg:doc if case=='web-copy' else None if case=='other-window' else window}
     screen.api.RawViewWalker.GetParentElement.side_effect=parents.get
-    screen.api.GetFocusedElement.return_value=ok
+    screen.api.GetFocusedElement.return_value={'dialog-focus':dlg,'text-focus':msg,'cancel-focus':cancel}.get(case,ok)
+    accept=case in ('valid','dialog-focus','text-focus','short-origin')
     if case=='stopped':
         with pytest.raises(DownloadError):
             screen.confirm_download(doc,Mock(side_effect=DownloadError('중단')))
     else:
-        assert screen.confirm_download(doc,Mock()) is (case=='valid')
-    assert screen.invoke.call_count==int(case=='valid')
+        assert screen.confirm_download(doc,Mock()) is accept
+    assert screen.invoke.call_count==int(accept)
+    if accept:screen.invoke.assert_called_once_with(ok)
 
 
 @pytest.mark.parametrize('case',['valid','other-owner','expired','duplicate','changed','unselected','unprotected','readonly'])
