@@ -8,7 +8,7 @@ from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlparse
 from verifier import KINDS,year_folder,excel_rows,read,key
-from hometax_controls import locate_radio,selected,candidates
+from hometax_controls import locate_radio,selected,candidates,control_name
 
 HOME='https://www.hometax.go.kr/'
 MENU='나의 메뉴 → 합계표 조회'
@@ -187,8 +187,9 @@ class BrowserDownloader(DownloadBatch):
                 if is_hometax(frame.url):yield frame
     def visible(self,locator):return [locator.nth(i) for i in range(locator.count()) if locator.nth(i).is_visible()]
     def control(self,frame,name,role='button'):
-        pattern=re.compile(r'^\s*'+r'\s*'.join(re.escape(c) for c in name if not c.isspace())+r'\s*$')
-        for locator in (frame.get_by_role(role,name=pattern),frame.get_by_role('link',name=pattern),frame.get_by_text(pattern)):
+        pattern=control_name(name)
+        roles=[role,'link','menuitem','tab','treeitem']
+        for locator in [*(frame.get_by_role(r,name=pattern) for r in roles),frame.get_by_text(pattern)]:
             items=self.visible(locator)
             if len(items)==1:return items[0]
             if len(items)>1:raise DownloadError(f'«{name}» 항목이 여러 개입니다. 합계표조회 화면 하나만 열어 주세요.')
@@ -198,7 +199,7 @@ class BrowserDownloader(DownloadBatch):
         for frame in self.frames():
             try:locate_radio(frame,'월별')
             except ValueError:continue
-            if '합계표' in frame.locator('body').inner_text():found.append(frame)
+            if '합계표' in re.sub(r'\s+','',frame.locator('body').inner_text()):found.append(frame)
         if len(found)!=1:raise DownloadError('로그인 후 합계표조회 화면 하나를 열어 주세요. '+MENU)
         return found[0]
     def menu_control(self,name):
@@ -216,22 +217,22 @@ class BrowserDownloader(DownloadBatch):
         pages[0].wait_for_timeout(200)
     def navigate(self):
         self.step('합계표 화면 확인')
-        try:return self.form()
-        except DownloadError:pass
-        for name in ('나의 메뉴','합계표 조회'):
-            self.step(name+' 메뉴 열기');deadline=time.monotonic()+15
-            while True:
-                self.check();control=self.menu_control(name)
-                if control is not None:
-                    self.click(control);break
-                if time.monotonic()>=deadline:raise DownloadError(f'«{name}» 메뉴를 찾지 못했습니다. '+MENU+' 경로를 직접 열어 주세요.')
-                self.pause()
-        self.step('합계표 화면 로딩 확인');deadline=time.monotonic()+15
+        opened=set()
+        deadline=time.monotonic()+40
         while True:
             self.check()
             try:return self.form()
-            except DownloadError:
-                if time.monotonic()>=deadline:raise
+            except DownloadError:pass
+            for name in ('합계표 조회','나의 메뉴'):
+                if name in opened or '합계표 조회' in opened:continue
+                control=self.menu_control(name)
+                if control is not None:
+                    self.step(name+' 열기')
+                    self.click(control)
+                    opened.add(name)
+                    break
+            if time.monotonic()>=deadline:
+                raise DownloadError('합계표 화면을 찾지 못했습니다. '+MENU+'를 열고 다시 시도하세요.')
             self.pause()
     def save_diagnostic(self,folder,error):
         """화면 본문·입력값·URL·인증정보 없이 알려진 항목의 탐색 결과만 저장."""

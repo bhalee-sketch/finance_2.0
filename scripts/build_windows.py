@@ -20,6 +20,12 @@ def build(version, output):
     if output.exists():
         raise ValueError('Choose a new build output directory.')
     output.mkdir(parents=True)
+    # Test the same screen API used by the signed-in workflow, with local data only.
+    test = subprocess.run([sys.executable, '-X', 'utf8', str(ROOT/'tests'/'windows_hometax_check.py')],
+                          cwd=ROOT, capture_output=True, encoding='utf-8', errors='replace', timeout=180)
+    if test.returncode:
+        raise RuntimeError('Chrome UI check failed: '+test.stderr.splitlines()[-1])
+    print(test.stdout)
     assets = output/'runtime-data'
     for name in sorted(RUNTIME_DATA):
         target = assets/name

@@ -6,14 +6,17 @@ import os
 from pathlib import Path
 import re
 
+from hometax_controls import control_name, radio_name
 from hometax_download import DownloadError, is_hometax
 
 # Windows SDK UIAutomationClient.h
 CHILDREN, DESCENDANTS = 2, 4
 CONTROL_TYPE, NAME, ENABLED, OFFSCREEN = 30003, 30005, 30010, 30022
 BUTTON, COMBO, LINK, ITEM, MENU_ITEM, RADIO, TEXT, DOCUMENT = 50000, 50003, 50005, 50007, 50011, 50013, 50020, 50030
+TAB_ITEM, TREE_ITEM = 50019, 50024
+ACTIONS = (BUTTON, LINK, MENU_ITEM, TAB_ITEM, TREE_ITEM)
 PATTERNS = {'Invoke':10000, 'Value':10002, 'ExpandCollapse':10005,
-            'SelectionItem':10010, 'LegacyIAccessible':10018}
+            'SelectionItem':10010, 'Toggle':10015, 'LegacyIAccessible':10018}
 
 
 def compact(text):
@@ -67,7 +70,7 @@ class ChromeScreen:
         for prop in (CONTROL_TYPE, NAME, ENABLED, OFFSCREEN):
             self.cache.AddProperty(prop)
         self.document_type = self.condition(DOCUMENT)
-        self.controls = self.condition(BUTTON, LINK, MENU_ITEM, COMBO, RADIO, TEXT)
+        self.controls = self.condition(*ACTIONS, COMBO, RADIO, TEXT)
 
     def condition(self, *types):
         conditions = [self.api.CreatePropertyCondition(CONTROL_TYPE, t) for t in types]
@@ -159,17 +162,51 @@ class Page:
     def __init__(self, screen, doc, nodes):
         self.screen, self.doc = screen, doc
         self.nodes = nodes
+        self._names = {}
         self.text = ' '.join(n.CachedName or '' for n in nodes if n.CachedControlType == TEXT)
         self.combos = [(n, compact(screen.value(n))) for n in nodes
                        if n.CachedControlType == COMBO and n.CachedIsEnabled]
 
-    def find(self, name, radio=False):
-        types = (RADIO,) if radio else (BUTTON, LINK, MENU_ITEM)
-        labels = {compact(name)}
+    def option_label(self, node):
+        """WebSquare may expose the radio's text in a separate accessibility element."""
+        if id(node) in self._names:
+            return self._names[id(node)]
+        label = compact(node.CachedName)
+        if not label or label in ('구분', '종류', '선택', '조회구분', '조회기간', '계산서종류', '발급종류', '계산서구분'):
+            linked = node.CurrentLabeledBy
+            if linked and linked.CurrentName:
+                label = compact(linked.CurrentName)
+            else:
+                # Only use the directly following label in the same container.
+                sibling = self.screen.api.ControlViewWalker.GetNextSiblingElement(node)
+                if sibling and sibling.CurrentControlType == TEXT:
+                    label = compact(sibling.CurrentName)
+        self._names[id(node)] = label
+        return label
+
+    def matches(self, name, radio=False):
         if radio:
-            labels.add(compact(name)+'선택')
-        matches = [n for n in self.nodes if n.CachedControlType in types
-                   and n.CachedIsEnabled and compact(n.CachedName) in labels]
+            pattern = radio_name(name)
+            matches = [n for n in self.nodes if n.CachedControlType == RADIO
+                       and pattern.fullmatch(self.option_label(n))]
+            if not matches:
+                matches = [n for n in self.nodes if n.CachedControlType == TAB_ITEM
+                           and pattern.fullmatch(compact(n.CachedName))]
+        else:
+            pattern = control_name(name)
+            matches = [n for n in self.nodes if n.CachedControlType in ACTIONS
+                       and n.CachedIsEnabled and pattern.fullmatch(n.CachedName or '')]
+        visible = [n for n in matches if not n.CachedIsOffscreen]
+        # 접힌 메뉴의 숨은 링크를 실행하지 않는다.
+        if name in ('나의 메뉴', '합계표 조회'):
+            return visible
+        return visible or matches
+
+    def find(self, name, radio=False):
+        matches = self.matches(name, radio)
+        if name == '로그아웃':
+            # 로그인 확인용이며 로그아웃 버튼은 누르지 않는다.
+            return bool(matches)
         if len(matches) > 1:
             raise DownloadError(f'«{name}» 항목이 여러 개입니다. 조회 화면을 하나만 열어 주세요.')
         return matches[0] if matches else None
@@ -179,6 +216,11 @@ class Page:
         if not node:
             raise DownloadError(f'«{name}» 버튼을 확인할 수 없습니다.')
         self.screen.guard(self.doc, node)
+        if node.CachedControlType in (TAB_ITEM, TREE_ITEM):
+            selection = self.screen.pattern(node, 'SelectionItem')
+            if selection:
+                selection.Select()
+                return
         self.screen.invoke(node)
 
     def selected(self, name):
@@ -186,13 +228,22 @@ class Page:
         if not node:
             return False
         selection = self.screen.pattern(node, 'SelectionItem')
-        if selection:
-            return bool(selection.CurrentIsSelected)
+        if selection and selection.CurrentIsSelected:
+            return True
+        toggle = self.screen.pattern(node, 'Toggle')
+        if toggle:
+            return toggle.CurrentToggleState == 1
+        props = node.CurrentAriaProperties or ''
+        state = re.search(r'(?:^|;)\s*checked=(true|false)(?:;|$)', props, re.I)
+        if state:
+            return state[1].lower() == 'true'
         legacy = self.screen.pattern(node, 'LegacyIAccessible')
         return bool(legacy and legacy.CurrentState & 0x10)  # STATE_SYSTEM_CHECKED
 
     def radio(self, name):
         node = self.find(name, True)
+        if not node or not node.CachedIsEnabled:
+            raise DownloadError(name+' 항목을 선택할 수 없습니다. 조회 조건을 확인하세요.')
         self.screen.guard(self.doc, node)
         selection = self.screen.pattern(node, 'SelectionItem')
         if selection:
@@ -203,12 +254,18 @@ class Page:
     def period(self, unit):
         pattern = r'(\d{4})년?' if unit == '년' else r'(0?[1-9]|1[0-2])월?'
         matches = [(n, int(m[1])) for n, label in self.combos if (m := re.fullmatch(pattern, label))]
+        if not matches:
+            return None, None
+        visible = [match for match in matches if not match[0].CachedIsOffscreen]
+        matches = visible or matches
         if len(matches) != 1:
-            raise DownloadError(f'조회 {unit} 선택 목록이 명확하지 않습니다. 합계표 조회에서 직접 설정해 주세요.')
+            raise DownloadError(f'조회 {unit} 선택 목록이 여러 개입니다. 합계표 조회 하나만 열어 주세요.')
         return matches[0]
 
     def choose(self, unit, number):
         node, current = self.period(unit)
+        if node is None:
+            raise DownloadError(f'조회 {unit} 선택 목록이 없습니다.')
         if current == number:
             return
         self.screen.guard(self.doc, node)

@@ -1,9 +1,18 @@
 """홈택스 선택 항목 탐색: 접근성 이름과 실제 연결 label을 함께 확인한다."""
 import re
+from functools import lru_cache
 
 
+# Match the option, not its position. Only allow known group captions and suffixes.
+@lru_cache(maxsize=16)
 def radio_name(name):
-    return re.compile(r'^\s*'+r'\s*'.join(re.escape(c) for c in name if not c.isspace())+r'(?:\s*선택)?\s*$')
+    labels = {
+        '전자세금계산서': ('전자세금계산서', '세금계산서', '전자세금계산서(과세)'),
+        '전자계산서': ('전자계산서', '계산서', '전자계산서(면세)'),
+    }.get(name, (name,))
+    choices = '|'.join(r'\s*'.join(map(re.escape, label)) for label in labels)
+    prefix = r'(?:(?:전자\(세금\)계산서구분|계산서구분|계산서종류|종류|매입매출구분|매출매입구분|조회구분|조회기간)\s*[:：]?\s*)?'
+    return re.compile(r'^\s*'+prefix+'(?:'+choices+r')(?:\s*선택(?:됨)?)?\s*$')
 
 
 RADIOS='input[type="radio"], [role="radio"]'
@@ -59,3 +68,24 @@ def selected(control):
     value=control.get_attribute('aria-checked')
     if value in ('true','false'):return value=='true'
     return control.is_checked()
+
+
+# 홈택스의 즐겨찾기, 전체 메뉴, 접근성 이름에 쓰이는 표기만 허용한다.
+# 예를 들어 '합계표 조회'를 '합계표 제출'이나 '합계표 조회 내역 삭제'와 혼동하면 안 된다.
+CONTROL_NAMES = {
+    '나의 메뉴': ('나의 메뉴 열기', '나의 메뉴 펼치기', '나의 메뉴 보기', '나의 메뉴 바로가기'),
+    '합계표 조회': tuple(prefix + '합계표 조회' + suffix
+                       for prefix in ('', '전자(세금)계산서', '전자세금계산서', '전자계산서', '(세금)계산서')
+                       for suffix in ('', '바로가기', '메뉴', '새창', '(새창)')),
+    '조회': ('조회하기',),
+    '명세서 조회': ('명세서 조회하기',),
+    '파일내려받기': ('파일 다운로드',),
+}
+
+
+@lru_cache(maxsize=32)
+def control_name(name):
+    names = set(CONTROL_NAMES.get(name, ())) | {name}
+    return re.compile(r'^\s*(?:'+'|'.join(
+        r'\s*'.join(map(re.escape, re.sub(r'\s+', '', item))) for item in sorted(names)
+    )+r')\s*$')

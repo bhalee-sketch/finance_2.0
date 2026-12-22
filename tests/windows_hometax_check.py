@@ -1,0 +1,137 @@
+"""Exercise the Windows accessibility adapter in an isolated Chrome with a local invoice form."""
+import base64
+import io
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from unittest.mock import patch
+
+from openpyxl import Workbook
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from hometax_chrome import SignedInDownloader
+from hometax_desktop import desktop
+from hometax_download import DownloadError
+from verifier import KINDS
+
+HTML = """<!doctype html><meta charset="UTF-8"><title>홈택스 UI test</title>
+<button>로그아웃</button>
+<button onclick="show('links')">나의 메뉴</button>
+<div hidden id="links"><a href="#" onclick="show('report');return false">합계표 조회</a></div>
+<section id="report" hidden>
+<h2>합계표 조회</h2>
+<label><input type="radio" name="tax" value="세금계산서">전자세금계산서</label>
+<label><input type="radio" name="tax" value="계산서">전자계산서</label>
+<label><input type="radio" name="side" value="매입">매입</label>
+<label><input type="radio" name="side" value="매출">매출</label>
+<label><input type="radio" name="period">월별</label>
+<select id="year"><option>2025년</option><option>2026년</option></select>
+<select id="month"><option>1월</option><option>11월</option></select>
+<button onclick="query()">조회</button>
+<div id="result" hidden>거래기간 : 2026.11.01 ~ 2026.11.30
+<button onclick="show('detail')">명세서 조회</button></div>
+<div id="detail" hidden><button onclick="show('popup')">파일내려받기</button></div>
+<div id="popup" hidden>내려받기 파일 종류 선택 검색 총 건수 : 1
+<select><option>1~1</option></select>
+<button onclick="save()">엑셀</button><button onclick="resetView()">취소</button></div>
+</section>
+<script>
+const get=id=>document.getElementById(id);
+const show=id=>setTimeout(()=>get(id).hidden=false,250);
+const files=WORKBOOKS;
+let chosen;
+function query(){
+ if(get('year').value!='2026년'||get('month').value!='11월'||!document.querySelector('[name=period]:checked')) return;
+ chosen=document.querySelector('[name=side]:checked').value+document.querySelector('[name=tax]:checked').value;
+ show('result');
+}
+function save(){
+ const a=document.createElement('a');
+ a.download=chosen+'.xlsx';
+ a.href=URL.createObjectURL(new Blob([Uint8Array.from(atob(files[chosen]), c=>c.charCodeAt(0))]));
+ a.click();
+}
+function resetView(){for(const id of ['popup','detail','result'])get(id).hidden=true;}
+</script>"""
+
+
+def workbook(kind):
+    wb = Workbook()
+    sheet = wb.active
+    sheet['A1'] = kind
+    sheet['A2'] = '거래기간 : 2026.11.01 ~ 2026.11.30'
+    sheet['B9'], sheet['C9'], sheet['E9'] = '등록번호', '상호', '공급가액'
+    if '세금' in kind:
+        sheet['F9'], sheet['G9'] = '세액', '합계'
+    sheet.append([None, '0000000000', '테스트', None, 100, 10, 110])
+    buffer = io.BytesIO()
+    wb.save(buffer)
+    wb.close()
+    return base64.b64encode(buffer.getvalue()).decode()
+
+
+def fixture(folder):
+    page = folder/'test.html'
+    html = HTML
+    if sys.platform == 'win32':
+        # Test radios where the visible label has no HTML "for" association.
+        html = html.replace('<label><input type="radio" name="tax" value="세금계산서">전자세금계산서</label>',
+                            '<input type="radio" name="tax" value="세금계산서" checked><span>전자세금계산서</span>')
+    page.write_text(html.replace('WORKBOOKS', json.dumps({k:workbook(k) for k in KINDS})), encoding='utf-8')
+    return page
+
+
+def check_windows(folder):
+    chrome = Path(os.environ['ProgramFiles'])/'Google/Chrome/Application/chrome.exe'
+    downloads = folder/'downloads'
+    downloads.mkdir()
+    page = fixture(folder)
+    profile = folder/'test-profile'
+    config = profile/'Default'/'Preferences'
+    config.parent.mkdir(parents=True)
+    config.write_text(json.dumps({'download':{'default_directory':str(downloads),'prompt_for_download':False}}))
+    proc = subprocess.Popen([str(chrome), '--no-first-run', '--no-default-browser-check',
+                             '--user-data-dir='+str(profile),page.as_uri()])
+    try:
+        # Only this temporary local fixture can be selected, never a real Chrome tab.
+        with patch('hometax_desktop.is_hometax', lambda url:url==page.as_uri()), desktop() as screen:
+            deadline = time.monotonic()+20
+            while True:
+                try:
+                    screen.select_window()
+                    break
+                except DownloadError:
+                    if time.monotonic()>=deadline:
+                        raise
+                    time.sleep(.4)
+            batch = SignedInDownloader(screen, downloads, threading.Event(), print)
+            batch.navigate()
+            form = batch.wait(lambda p:p.selected('전자세금계산서'), 'initial selection not recognized', 5)
+            form.radio('전자계산서')
+            batch.wait(lambda p:p.selected('전자계산서'), 'selection did not change', 5)
+            results = batch.run(folder/'settings',2026,11)
+            for kind, state, message in results:
+                if state != '저장 완료':
+                    info = next((folder/'settings').rglob('화면진단.json'), None)
+                    detail = json.loads(info.read_text(encoding='utf-8')) if info else {}
+                    raise RuntimeError(f'{kind}: {state} {message} {detail}')
+                assert Path(message).read_bytes() == (downloads/(kind+'.xlsx')).read_bytes()
+            print('HomeTax Chrome UIA: 4/4')
+    except Exception as exc:
+        import traceback
+        detail = ' | '.join(traceback.format_exc().splitlines()[-10:])
+        raise RuntimeError('UIA check: '+detail) from exc
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            proc.wait(timeout=10)
+
+
+if __name__ == '__main__':
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as directory:
+        check_windows(Path(directory).resolve())

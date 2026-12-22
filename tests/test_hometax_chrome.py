@@ -209,3 +209,52 @@ def test_ui_separate_button_does_not_request_password_or_launch(tmp_path, monkey
         assert signed.isEnabled() and buttons['Chrome 열기 · 직접 로그인'].isEnabled()
     finally:
         root.destroy()
+
+
+def test_already_open_menu_and_form_do_not_get_closed(tmp_path):
+    class OpenMenu(Screen):
+        def find(self, name, radio=False):
+            return name=='로그아웃' or super().find(name, radio)
+    for state, expected in [('menu',['합계표 조회']),('form',[])]:
+        screen=OpenMenu(tmp_path)
+        screen.state=state
+        ht.SignedInDownloader(screen,tmp_path,threading.Event(),Mock()).navigate()
+        assert screen.actions==expected
+
+
+def test_only_unambiguous_menu_items_are_clicked():
+    from hometax_desktop import Page, BUTTON, LINK
+    def item(label, hidden=False, role=BUTTON):
+        return Mock(CachedIsEnabled=True, CachedIsOffscreen=hidden, CachedControlType=role, CachedName=label)
+    screen=Mock()
+    target=item('합계표 조회',role=LINK)
+    nodes=[item('나의 메뉴 열기'), item('합계표 조회', True), target, item('합계표 조회 내역 삭제'),
+           item('로그아웃'),item('로그아웃')]
+    page=Page(screen,Mock(),nodes)
+    assert page.find('로그아웃')
+    assert page.find('나의 메뉴') is nodes[0]
+    page.click('합계표 조회')
+    screen.invoke.assert_called_once_with(target)
+    nodes.append(item('전자(세금)계산서 합계표 조회'))
+    with pytest.raises(DownloadError, match='여러 개'):
+        page.click('합계표 조회')
+    screen.invoke.assert_called_once()
+
+
+@pytest.mark.parametrize('label', ['', '세금계산서', '전자 세금계산서 선택됨', '계산서 구분 : 전자세금계산서'])
+def test_radio_with_separate_or_decorated_label(label):
+    from hometax_desktop import Page, RADIO, TEXT
+    screen=Mock()
+    node=Mock(CachedControlType=RADIO,CachedIsEnabled=True,CachedIsOffscreen=False,
+              CachedName=label,CurrentLabeledBy=None,CurrentAriaProperties='checked=true;')
+    screen.api.ControlViewWalker.GetNextSiblingElement.return_value=Mock(
+        CurrentControlType=TEXT,CurrentName='전자세금계산서')
+    provider=Mock(CurrentIsSelected=False)
+    screen.pattern.side_effect=lambda n,pat:provider if pat=='SelectionItem' else None
+    page=Page(screen,Mock(),[node])
+    assert page.selected('전자세금계산서')
+    assert not page.selected('전자계산서')
+    node.CurrentAriaProperties='checked=false'
+    assert not page.selected('전자세금계산서')
+    page.radio('전자세금계산서')
+    provider.Select.assert_called_once()

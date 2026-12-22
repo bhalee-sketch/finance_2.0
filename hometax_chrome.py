@@ -1,5 +1,6 @@
 """사용자가 이미 로그인한 Chrome에서 합계표 4종 받기. 브라우저 설정은 변경하지 않는다."""
 import os
+import json
 from pathlib import Path
 import re
 import shutil
@@ -103,46 +104,83 @@ class SignedInDownloader(DownloadBatch):
         self.screen = screen
         self.folder = Path(folder)
         self.started = False
+        self.last_page = None
+
+    def save_diagnostic(self, folder, error):
+        # 버튼 개수만 기록한다. 페이지 본문, 파일명, URL, 입력값은 수집하지 않는다.
+        try:
+            info = {'stage': self.stage, 'error': type(error).__name__}
+            if self.last_page is not None:
+                info['buttons'] = {name: len(self.last_page.matches(name)) for name in
+                                   ('로그아웃', '나의 메뉴', '합계표 조회', '조회', '명세서 조회', '파일내려받기', '엑셀')}
+                info['options'] = {name: len(self.last_page.matches(name, True)) for name in
+                                   ('전자세금계산서', '전자계산서', '매입', '매출', '월별')}
+                info['combos'] = len(self.last_page.combos)
+            target = Path(folder)/'화면진단.json'
+            target.write_text(json.dumps(info, ensure_ascii=False, indent=2), encoding='utf-8')
+            return target
+        except Exception:
+            return None
 
     def wait(self, condition, hint, timeout=20):
-        deadline = time.monotonic() + timeout
+        deadline = time.monotonic()+timeout
         while True:
             self.check()
-            page = self.screen.read()
-            if condition(page):
-                self.check()
-                return page
+            try:
+                self.last_page = page = self.screen.read()
+                if condition(page):
+                    self.check()
+                    return page
+            except Exception as exc:
+                # 화면 전환 중 사라진 접근성 요소는 읽기만 다시 시도한다.
+                if getattr(exc, 'hresult', None) not in (-2147220991, -2147417848):
+                    raise
             if time.monotonic() >= deadline:
                 raise DownloadError(hint)
             time.sleep(.25)
 
+    @staticmethod
+    def form(page):
+        return (POPUP not in compact(page.text) and page.find('월별', True)
+                and page.find('매입', True) and page.find('매출', True)
+                and page.find('조회'))
+
     def navigate(self):
-        if not self.started:
-            self.step('로그인된 홈택스 확인')
-            self.screen.select_window()
-            page = self.wait(lambda p:p.find('로그아웃'), '홈택스 로그인과 대상 사업자를 확인하세요.', 6)
-            if not page.find('월별', True):
-                for name in ('나의 메뉴','합계표 조회'):
-                    self.step(name)
-                    page = self.wait(lambda p:p.find(name), '홈택스에서 나의 메뉴 → 합계표 조회를 열고 다시 시도하세요.')
-                    page.click(name)
-            self.started = True
-        self.wait(lambda p:p.find('월별', True) and p.find('조회') and POPUP not in compact(p.text),
-                  '홈택스 합계표 조회 화면을 확인하세요.')
+        if self.started:
+            self.wait(self.form, '홈택스 합계표 조회 화면을 확인하세요.')
+            return
+        self.step('로그인된 홈택스 확인')
+        self.screen.select_window()
+        self.wait(lambda p:p.find('로그아웃'), '홈택스 로그인과 대상 사업자를 확인하세요.', 10)
+        hint = '홈택스에서 합계표 조회를 직접 열어 주세요. 열리면 자동으로 계속합니다.'
+        for name in ('나의 메뉴', '합계표 조회'):
+            self.step(name+' 확인 · '+hint)
+            page = self.wait(lambda p:self.form(p) or p.find('합계표 조회') or (name=='나의 메뉴' and p.find(name)), hint, 30)
+            if self.form(page):
+                break
+            if name == '나의 메뉴' and page.find('합계표 조회'):
+                continue
+            self.step(name+' 열기')
+            page.click(name)
+        self.step('합계표 화면 대기')
+        self.wait(self.form, '홈택스에서 합계표 조회 화면을 확인한 뒤 다시 시도하세요.', 30)
+        self.started = True
 
     def download_one(self, year, month, kind, staging):
         self.navigate()
         labels = ('전자세금계산서' if '세금' in kind else '전자계산서', kind[:2], '월별')
         self.step(kind+' 조회 조건 설정')
         for label in labels:
-            hint = label+' 선택을 확인해 주세요.'
+            self.step(kind+' · '+label+' 선택')
+            hint = '화면에서 '+label+' 항목을 찾지 못했습니다.'
             page = self.wait(lambda p:p.find(label, True), hint)
             if not page.selected(label):
                 page.radio(label)
-                self.wait(lambda p:p.selected(label), hint)
+                self.wait(lambda p:p.selected(label), label+' 선택 상태를 확인할 수 없습니다.')
         for unit, number in (('년', year), ('월', month)):
-            self.check()
-            self.screen.read().choose(unit, number)
+            self.step(kind+f' · {number}{unit} 선택')
+            page = self.wait(lambda p:p.period(unit)[1] is not None, f'{number}{unit} 선택 목록을 확인하세요.')
+            page.choose(unit, number)
             self.wait(lambda p:p.period(unit)[1] == number, f'{number}{unit}을 선택할 수 없습니다.')
         def matches(page):
             return (all(page.selected(label) for label in labels) and page.period('년')[1] == year
