@@ -25,7 +25,8 @@ def build(version, output):
                           cwd=ROOT, capture_output=True, encoding='utf-8', errors='replace', timeout=180)
     if test.returncode:
         raise RuntimeError('Chrome UI check failed: '+test.stderr.splitlines()[-1])
-    print(test.stdout)
+    # Windows build logs may use a code page without Korean characters.
+    print(ascii(test.stdout))
     assets = output/'runtime-data'
     for name in sorted(RUNTIME_DATA):
         target = assets/name
