@@ -205,6 +205,15 @@ def test_ui_separate_button_does_not_request_password_or_launch(tmp_path, monkey
             q.application().processEvents()
             time.sleep(.01)
         assert run.call_args.args[:4] == (tmp_path,2026,11,tmp_path)
+        assert run.call_args.kwargs == {'new_tab':False}
+        primary=buttons['Chrome 새 탭에서 4종 받기']
+        assert primary.isDefault()
+        primary.click()
+        deadline=time.monotonic()+5
+        while time.monotonic()<deadline and not primary.isEnabled():
+            q.application().processEvents()
+            time.sleep(.01)
+        assert run.call_count==2 and run.call_args.kwargs=={'new_tab':True}
         password.assert_not_called()
         assert signed.isEnabled() and buttons['Chrome 열기 · 직접 로그인'].isEnabled()
     finally:
@@ -258,3 +267,121 @@ def test_radio_with_separate_or_decorated_label(label):
     assert not page.selected('전자세금계산서')
     page.radio('전자세금계산서')
     provider.Select.assert_called_once()
+
+
+def test_new_tab_only_launches_normal_chrome_with_home_url(monkeypatch):
+    import hometax_desktop as hd
+    popen = Mock()
+    monkeypatch.setattr(hd, 'chrome_path', lambda: 'chrome.exe')
+    monkeypatch.setattr(hd.subprocess, 'Popen', popen)
+    hd.launch_home()
+    popen.assert_called_once_with(['chrome.exe','https://www.hometax.go.kr/'])
+
+
+def test_attach_only_new_selected_tab_and_stop_on_switch(monkeypatch):
+    import hometax_desktop as hd
+    screen = ChromeScreen(Mock(),Mock())
+    window = Mock(CurrentNativeWindowHandle=7,CurrentName='국세청 홈택스',CurrentIsOffscreen=False)
+    old = Mock(CurrentIsSelected=False)
+    new = Mock(CurrentIsSelected=True)
+    screen.chrome_windows = lambda:[window]
+    screen.document = lambda w:True
+    screen.pattern = lambda tab, prop:tab
+    launch = Mock()
+    monkeypatch.setattr(hd,'launch_home',launch)
+    screen.browser_tabs = Mock(side_effect=[{1:old},{1:old,2:new}])
+    screen.open_home(Mock())
+    launch.assert_called_once()
+    assert screen.tab is new and screen.main is window
+    screen.check_tab()
+    new.CurrentIsSelected=False
+    old.CurrentIsSelected=True
+    with pytest.raises(DownloadError,match='다른 탭'):
+        screen.read()
+    screen.browser_tabs = lambda w:{1:old}
+    with pytest.raises(DownloadError,match='새 홈택스 탭'):
+        screen.open_home(Mock(),timeout=0)
+
+
+def test_new_tab_login_wait_then_run_once(tmp_path,monkeypatch):
+    class NewTab(Screen):
+        opened=0
+        checks=0
+
+        def open_home(self,check):
+            self.opened+=1
+            check()
+            self.selected_window=True
+
+        def select_window(self):
+            pytest.fail('기존 창으로 임의 전환')
+
+        def read(self, *, login=False):
+            if login:
+                self.checks+=1
+                if self.checks==1:
+                    return None
+                if self.checks==2:
+                    return Mock(find=Mock(return_value=False))
+            return super().read()
+
+    folder=tmp_path/'downloads'
+    folder.mkdir()
+    screen=NewTab(folder)
+    monkeypatch.setattr(ht.time,'sleep',lambda s:None)
+    worker=ht.SignedInDownloader(screen,folder,threading.Event(),Mock(),new_tab=True)
+    results=worker.run(tmp_path/'data',2026,11)
+    assert [row[1] for row in results]==['저장 완료']*4, results
+    assert screen.opened==1 and screen.checks==3
+    assert screen.actions[:2]==['나의 메뉴','합계표 조회']
+    worker.run(tmp_path/'data',2026,11)
+    assert screen.opened==1
+
+
+def test_new_tab_login_cancel_prevents_query(tmp_path,monkeypatch):
+    stop=threading.Event()
+    screen=Mock()
+    screen.read.return_value=None
+    monkeypatch.setattr(ht.time,'sleep',lambda s:stop.set())
+    batch=ht.SignedInDownloader(screen,tmp_path,stop,Mock(),new_tab=True)
+    with pytest.raises(DownloadError,match='중단'):
+        batch.navigate()
+    screen.open_home.assert_called_once()
+    screen.select_window.assert_not_called()
+    screen.click.assert_not_called()
+
+
+def test_hometax_report_title_and_page_size_from_diagnostic():
+    from hometax_desktop import Page, BUTTON, TEXT, RADIO, COMBO
+    def item(role,label,selected=False):
+        return Mock(CachedControlType=role,CachedName=label,CachedIsEnabled=True,
+                    CachedIsOffscreen=False,CurrentAriaProperties='checked='+str(selected).lower())
+    screen=Mock()
+    screen.pattern.return_value=None
+    screen.value=lambda n:n.CachedName
+    title=item(TEXT,'전자세금계산서 합계표 조회 (매출)')
+    untaxed=item(RADIO,'전자계산서')
+    buy=item(RADIO,'매입')
+    nodes=[title,untaxed,buy,item(RADIO,'일자별',True),item(RADIO,'월별'),item(RADIO,'분기별'),
+           item(BUTTON,'조회'),item(BUTTON,'명세서 조회'),item(BUTTON,'파일내려받기'),
+           item(COMBO,'거래처상호'),item(COMBO,'오름차순'),item(COMBO,'10')]
+    page=Page(screen,Mock(),nodes)
+    assert ht.SignedInDownloader.form(page)
+    assert page.selected('전자세금계산서') and page.selected('매출')
+    assert not page.selected('전자계산서') and not page.selected('매입')
+    assert not page.selected('월별')
+    assert page.period('월')==(None,None)
+    nodes[6:6]=[item(COMBO,'2026년'),item(COMBO,'12월')]
+    page=Page(screen,Mock(),nodes)
+    assert page.period('월')[1]==12 and page.period('년')[1]==2026
+    buy.CurrentAriaProperties='checked=true'
+    assert not page.selected('매출')
+    assert not Page(screen,Mock(),nodes[1:]).selected('전자세금계산서')
+    assert not Page(screen,Mock(),nodes+[item(TEXT,'전자계산서 합계표 조회 (매입)')]).selected('전자세금계산서')
+
+
+@pytest.mark.parametrize('caption,expected',[('분류 전자세금계산서','전자세금계산서'),('* 구분 매출','매출'),
+                                             ('작성일자 월별','월별')])
+def test_report_group_captions(caption,expected):
+    from hometax_controls import radio_name
+    assert radio_name(expected).fullmatch(caption)

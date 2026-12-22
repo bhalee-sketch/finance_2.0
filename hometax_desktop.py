@@ -5,16 +5,17 @@ from contextlib import contextmanager
 import os
 from pathlib import Path
 import re
+import subprocess
 import time
 
 from hometax_controls import control_name, radio_name
-from hometax_download import DownloadError, is_hometax
+from hometax_download import HOME, DownloadError, is_hometax
 
 # Windows SDK UIAutomationClient.h
 CHILDREN, DESCENDANTS = 2, 4
 CONTROL_TYPE, NAME, ENABLED, OFFSCREEN = 30003, 30005, 30010, 30022
 BUTTON, COMBO, LINK, ITEM, MENU_ITEM, RADIO, TEXT, DOCUMENT = 50000, 50003, 50005, 50007, 50011, 50013, 50020, 50030
-TAB_ITEM, TREE_ITEM = 50019, 50024
+TAB_LIST, TAB_ITEM, TREE_ITEM = 50018, 50019, 50024
 ACTIONS = (BUTTON, LINK, MENU_ITEM, TAB_ITEM, TREE_ITEM)
 PATTERNS = {'Invoke':10000, 'Value':10002, 'ExpandCollapse':10005,
             'SelectionItem':10010, 'Toggle':10015, 'LegacyIAccessible':10018}
@@ -22,6 +23,35 @@ PATTERNS = {'Invoke':10000, 'Value':10002, 'ExpandCollapse':10005,
 
 def compact(text):
     return re.sub(r'\s+', '', text or '')
+
+
+def chrome_path():
+    """Use the registered browser, without reading or overriding profile preferences."""
+    import winreg
+    key = r'Software\Microsoft\Windows\CurrentVersion\App Paths\chrome.exe'
+    for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+        try:
+            with winreg.OpenKey(hive, key) as handle:
+                value = winreg.QueryValueEx(handle, '')[0]
+            path = Path(os.path.expandvars(value.strip('"')))
+            if path.is_absolute() and path.name.lower() == 'chrome.exe' and path.is_file():
+                return path
+        except OSError:
+            continue
+    for var in ('LOCALAPPDATA', 'ProgramFiles', 'ProgramFiles(x86)'):
+        if os.environ.get(var):
+            path = Path(os.environ[var])/'Google/Chrome/Application/chrome.exe'
+            if path.is_file():
+                return path
+    raise DownloadError('Chrome 설치 경로를 확인할 수 없습니다. Chrome에서 홈택스를 직접 열어 주세요.')
+
+
+def launch_home():
+    # A URL-only launch is forwarded by Chrome to its last active normal window.
+    try:
+        subprocess.Popen([str(chrome_path()), HOME])
+    except OSError as exc:
+        raise DownloadError('Chrome 새 탭을 열지 못했습니다. Chrome 설치 상태를 확인하세요.') from exc
 
 
 def chrome_process(pid):
@@ -67,6 +97,7 @@ class ChromeScreen:
         self.api, self.uia = api, uia
         self.window = None
         self.main = None
+        self.tab = None
         self.cache = api.CreateCacheRequest()
         for prop in (CONTROL_TYPE, NAME, ENABLED, OFFSCREEN):
             self.cache.AddProperty(prop)
@@ -95,14 +126,75 @@ class ChromeScreen:
             return doc
         return None
 
-    def select_window(self):
+    def chrome_windows(self):
         windows = self.api.GetRootElement().FindAll(CHILDREN, self.api.CreatePropertyCondition(30012, 'Chrome_WidgetWin_1'))
-        found = []
         for window in elements(windows):
-            if window.CurrentIsOffscreen or '홈택스' not in compact(window.CurrentName):
-                continue
-            if chrome_process(window.CurrentProcessId) and self.document(window):
-                found.append(window)
+            if chrome_process(window.CurrentProcessId):
+                yield window
+
+    def browser_tabs(self, window):
+        # Restrict the search to Chrome's own tab strip, never tabs inside a web page.
+        strip = window.FindFirst(DESCENDANTS, self.condition(TAB_LIST))
+        if not strip:
+            return {}
+        parent = strip
+        while parent and not self.api.CompareElements(parent, window):
+            if parent.CurrentControlType == DOCUMENT:
+                return {}
+            parent = self.api.RawViewWalker.GetParentElement(parent)
+        if not parent:
+            return {}
+        tabs = strip.FindAll(DESCENDANTS, self.condition(TAB_ITEM))
+        return {tuple(t.GetRuntimeId()): t for t in elements(tabs)}
+
+    def open_home(self, check, timeout=40):
+        """Only bind a newly selected tab that has loaded a trusted HomeTax document."""
+        check()
+        before = {w.CurrentNativeWindowHandle: set(self.browser_tabs(w)) for w in self.chrome_windows()}
+        check()
+        launch_home()
+        deadline = time.monotonic()+timeout
+        while True:
+            check()
+            found = []
+            for window in self.chrome_windows():
+                if window.CurrentIsOffscreen or '홈택스' not in compact(window.CurrentName):
+                    continue
+                if not self.document(window):
+                    continue
+                previous = before.get(window.CurrentNativeWindowHandle, set())
+                tabs = self.browser_tabs(window)
+                if len(tabs) <= len(previous):
+                    continue
+                for key in tabs.keys() - previous:
+                    tab = tabs[key]
+                    selection = self.pattern(tab, 'SelectionItem')
+                    if selection and selection.CurrentIsSelected:
+                        found.append((window, tab))
+            if len(found) > 1:
+                raise DownloadError('새 홈택스 탭이 여러 개입니다. 작업할 탭 하나만 선택해 주세요.')
+            if found:
+                self.main, self.tab = found[0]
+                self.window = self.main
+                return
+            if time.monotonic() >= deadline:
+                raise DownloadError('새 홈택스 탭을 확인하지 못했습니다. 홈택스 탭을 선택하고 ‘로그인된 홈택스에서 4종 받기’를 눌러 주세요.')
+            time.sleep(.3)
+
+    def check_tab(self):
+        if self.tab is not None:
+            try:
+                selection = self.pattern(self.tab, 'SelectionItem')
+                if selection and selection.CurrentIsSelected:
+                    return
+            except Exception as exc:
+                if not isinstance(exc, OSError) and not hasattr(exc, 'hresult'):
+                    raise
+            raise DownloadError('새 홈택스 탭을 닫았거나 다른 탭으로 전환했습니다. 작업을 중단합니다.')
+
+    def select_window(self):
+        found = [w for w in self.chrome_windows() if not w.CurrentIsOffscreen
+                 and '홈택스' in compact(w.CurrentName) and self.document(w)]
         if len(found) > 1:
             raise DownloadError('홈택스가 표시된 Chrome 창이 여러 개입니다. 대상 창 하나만 표시하세요.')
         if not found:
@@ -124,15 +216,19 @@ class ChromeScreen:
                 return popup
         return self.main
 
-    def read(self):
+    def read(self, *, login=False):
+        self.check_tab()
         self.window = self.active_window()
         doc = self.document(self.window)
         if not doc:
+            if login:
+                return None  # wait through manual login redirects without interacting
             raise DownloadError('홈택스 탭이 변경되었거나 화면을 확인할 수 없습니다.')
         nodes = doc.FindAllBuildCache(DESCENDANTS, self.controls, self.cache)
         return Page(self, doc, list(elements(nodes)))
 
     def guard(self, doc, node):
+        self.check_tab()
         current = self.document(self.window)
         if not current or not self.api.CompareElements(doc, current):
             raise DownloadError('홈택스 화면이 변경되어 중단했습니다.')
@@ -165,15 +261,28 @@ class Page:
         self.nodes = nodes
         self._names = {}
         self.text = ' '.join(n.CachedName or '' for n in nodes if n.CachedControlType == TEXT)
-        self.combos = [(n, compact(screen.value(n))) for n in nodes
-                       if n.CachedControlType == COMBO and n.CachedIsEnabled]
+        self.combos = []
+        self.period_boxes = []
+        in_form = True
+        for node in nodes:
+            if (node.CachedControlType in ACTIONS and compact(node.CachedName)
+                    in ('명세서조회', '명세서조회하기', '파일내려받기')):
+                in_form = False
+            if node.CachedControlType == COMBO and node.CachedIsEnabled:
+                entry = node, compact(screen.value(node))
+                self.combos.append(entry)
+                # The page-size dropdown in the detail table often reads "10".
+                if in_form:
+                    self.period_boxes.append(entry)
+        self.report_titles = set(re.findall(
+            r'(전자세금계산서|전자계산서)합계표조회[(（](매출|매입)[)）]', compact(self.text)))
 
     def option_label(self, node):
         """WebSquare may expose the radio's text in a separate accessibility element."""
         if id(node) in self._names:
             return self._names[id(node)]
-        label = compact(node.CachedName)
-        if not label or label in ('구분', '종류', '선택', '조회구분', '조회기간', '계산서종류', '발급종류', '계산서구분'):
+        label = compact(node.CachedName).lstrip('*＊')
+        if not label or label in ('분류', '작성일자', '구분', '종류', '선택', '조회구분', '조회기간', '계산서종류', '발급종류', '계산서구분'):
             linked = node.CurrentLabeledBy
             if linked and linked.CurrentName:
                 label = compact(linked.CurrentName)
@@ -227,7 +336,16 @@ class Page:
     def selected(self, name):
         node = self.find(name, True)
         if not node:
-            return False
+            # Some HomeTax builds expose only the unselected option by name.
+            # Require a unique, explicit report title and a non-selected peer.
+            peers = {'매출':'매입', '매입':'매출', '전자세금계산서':'전자계산서', '전자계산서':'전자세금계산서'}
+            if len(self.report_titles) != 1 or name not in peers or name not in next(iter(self.report_titles)):
+                return False
+            other = self.find(peers[name], True)
+            return bool(other and self.selection_state(other) is False)
+        return self.selection_state(node) is True
+
+    def selection_state(self, node):
         selection = self.screen.pattern(node, 'SelectionItem')
         if selection and selection.CurrentIsSelected:
             return True
@@ -239,7 +357,9 @@ class Page:
         if state:
             return state[1].lower() == 'true'
         legacy = self.screen.pattern(node, 'LegacyIAccessible')
-        return bool(legacy and legacy.CurrentState & 0x10)  # STATE_SYSTEM_CHECKED
+        if legacy:
+            return bool(legacy.CurrentState & 0x10)  # STATE_SYSTEM_CHECKED
+        return False if selection else None
 
     def radio(self, name):
         node = self.find(name, True)
@@ -254,7 +374,7 @@ class Page:
 
     def period(self, unit):
         pattern = r'(\d{4})년?' if unit == '년' else r'(0?[1-9]|1[0-2])월?'
-        matches = [(n, int(m[1])) for n, label in self.combos if (m := re.fullmatch(pattern, label))]
+        matches = [(n, int(m[1])) for n, label in self.period_boxes if (m := re.fullmatch(pattern, label))]
         if not matches:
             return None, None
         visible = [match for match in matches if not match[0].CachedIsOffscreen]

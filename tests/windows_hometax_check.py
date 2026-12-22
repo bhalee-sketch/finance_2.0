@@ -135,6 +135,10 @@ def check_windows(folder):
             url.rstrip('/')+',*': {'setting':1}
         }}}}
     }))
+    def open_test_tab():
+        # Send only the local fixture URL to the same isolated Chrome profile.
+        subprocess.run([str(chrome), '--user-data-dir='+str(profile),url],timeout=15)
+
     proc = subprocess.Popen([str(chrome), '--no-first-run', '--no-default-browser-check',
                              '--user-data-dir='+str(profile),url])
     try:
@@ -149,8 +153,14 @@ def check_windows(folder):
                     if time.monotonic()>=deadline:
                         raise
                     time.sleep(.4)
-            batch = SignedInDownloader(screen, downloads, threading.Event(), print)
-            batch.navigate()
+            original_window = screen.main.CurrentNativeWindowHandle
+            existing = set(screen.browser_tabs(screen.main))
+            assert existing, 'Chrome native tab strip not found'
+            batch = SignedInDownloader(screen, downloads, threading.Event(), print, new_tab=True)
+            with patch('hometax_desktop.launch_home', open_test_tab):
+                batch.navigate()
+            assert screen.main.CurrentNativeWindowHandle == original_window
+            assert set(screen.browser_tabs(screen.main)) > existing
             form = batch.wait(lambda p:p.selected('전자세금계산서'), 'initial selection not recognized', 5)
             form.radio('전자계산서')
             batch.wait(lambda p:p.selected('전자계산서'), 'selection did not change', 5)

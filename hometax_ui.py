@@ -52,9 +52,8 @@ def open_hometax(parent,root_path,initial_year,initial_month,center,open_file):
     window.minsize(860,620);center(window,1000,720)
     body=ttk.Frame(window,padding=18);body.pack(fill='both',expand=True)
     ttk.Label(body,text='홈택스 자료 내려받기',style='Section.TLabel').pack(anchor='w')
-    ttk.Label(body,text='별도 Chrome 창에서 로그인하거나, 이미 로그인한 홈택스 첫 화면에서 바로 받을 수 있습니다.',
+    ttk.Label(body,text='사용 중인 Chrome에서 홈택스를 새 탭으로 엽니다. 로그인이 필요하면 로그인 후 사업자를 선택해 주세요.',
               style='Muted.TLabel',wraplength=800).pack(fill='x',pady=(5,0))
-    ttk.Label(body,text=f'지정 인증서: 만료일 {EXPIRY} (소유자명 무관 · 일치하는 1개만 선택)',style='Accent.TLabel').pack(anchor='w',pady=(5,0))
     bar=ttk.Frame(body);bar.pack(fill='x',pady=12)
     year=tk.StringVar(value=str(initial_year));month=tk.StringVar(value=str(initial_month))
     ttk.Label(bar,text='연도').pack(side='left');year_input=ttk.Spinbox(bar,from_=1900,to=9999,textvariable=year,width=7);year_input.pack(side='left',padx=6)
@@ -64,10 +63,11 @@ def open_hometax(parent,root_path,initial_year,initial_month,center,open_file):
         try:target.set('저장 폴더: '+str(year_folder(root_path,year.get())/f'{int(month.get())}월'))
         except ValueError:target.set('연도와 월을 확인하세요.')
     year.trace_add('write',preview);month.trace_add('write',preview);preview()
-    buttons=ttk.Frame(body);buttons.pack(fill='x',pady=12)
+    primary=ttk.Frame(body);primary.pack(fill='x',pady=(10,6))
     signed=ttk.Frame(body);signed.pack(fill='x',pady=(0,6))
     chrome_folder=tk.StringVar(value=str(downloads_folder()))
-    ttk.Label(body,text='첫 화면 또는 합계표 조회에서 사업자를 확인하세요. Chrome이 여러 파일 다운로드를 요청하면 직접 확인하세요.',
+    buttons=ttk.Frame(body);buttons.pack(fill='x',pady=(0,6))
+    ttk.Label(body,text=f'별도 창에서 자동 로그인할 때 사용하는 인증서 만료일은 {EXPIRY}입니다. Chrome의 여러 파일 다운로드 요청은 직접 확인하세요.',
               style='Muted.TLabel',wraplength=800).pack(fill='x',pady=(0,8))
     tree=ttk.Treeview(body,columns=('kind','state','info'),show='headings',height=5)
     for key,label,width in [('kind','자료 종류',150),('state','진행',125),('info','저장 파일 / 확인사항',500)]:tree.heading(key,text=label);tree.column(key,width=width,anchor='w')
@@ -188,7 +188,7 @@ def open_hometax(parent,root_path,initial_year,initial_month,center,open_file):
         if removed and ready:busy=False
         update_buttons();status.set('현재 단계가 끝나면 중단합니다. 이미 저장한 파일은 유지됩니다.')
     def update_buttons():
-        for widget in (signed_button,folder_button):
+        for widget in (new_tab_button,signed_button,folder_button):
             widget.configure(state='disabled' if closing or busy or ready else 'normal')
         if closing:
             for widget in (auto_button,launch_button,download_button,cancel_button,year_input,month_input):widget.configure(state='disabled')
@@ -197,15 +197,16 @@ def open_hometax(parent,root_path,initial_year,initial_month,center,open_file):
         launch_button.configure(state='disabled' if busy or ready else 'normal');download_button.configure(state='normal' if ready and not busy else 'disabled')
         cancel_button.configure(state='normal' if busy else 'disabled')
         year_input.configure(state='disabled' if busy else 'normal');month_input.configure(state='disabled' if busy else 'readonly')
+    ttk.Label(buttons,text='별도 Chrome 창').pack(side='left',padx=(0,10))
     auto_button=ttk.Button(buttons,text='로그인 · 4종 받기',command=login_download);auto_button.pack(side='left',padx=(0,7))
     launch_button=ttk.Button(buttons,text='Chrome 열기 · 직접 로그인',command=launch);launch_button.pack(side='left',padx=(0,7))
     download_button=ttk.Button(buttons,text='로그인 완료 · 4종 받기',command=download,state='disabled');download_button.pack(side='left',padx=7)
-    cancel_button=ttk.Button(buttons,text='중단',command=cancel,state='disabled');cancel_button.pack(side='left',padx=7)
+    cancel_button=ttk.Button(primary,text='중단',command=cancel,state='disabled');cancel_button.pack(side='right',padx=7)
     def choose_downloads():
         folder=filedialog.askdirectory(parent=window,title='Chrome 다운로드 폴더 선택',initialdir=chrome_folder.get())
         if folder:chrome_folder.set(str(folder))
 
-    def signed_download():
+    def signed_download(new_tab=True):
         nonlocal busy,worker
         if busy or ready or closing:return
         try:
@@ -215,17 +216,20 @@ def open_hometax(parent,root_path,initial_year,initial_month,center,open_file):
         folder=Path(chrome_folder.get())
         def run_signed():
             try:
-                result=download_signed_in(root_path,y,m,folder,stop,lambda value:send('progress',value))
+                result=download_signed_in(root_path,y,m,folder,stop,lambda value:send('progress',value),new_tab=new_tab)
                 send('done',result)
             except DownloadError as exc:send('error',str(exc))
             except Exception:send('error','홈택스 화면을 확인할 수 없습니다. Windows 화면 접근 권한과 다운로드 폴더를 확인하세요.')
             finally:send('closed')
         for kind in KINDS:tree.item(kind,values=(kind,'대기',''))
         stop.clear();busy=True;update_buttons()
-        status.set('로그인된 홈택스 화면을 확인합니다. 탭을 변경하거나 다른 파일을 내려받지 마세요.')
+        status.set('Chrome 새 탭으로 홈택스를 엽니다.' if new_tab else '로그인된 홈택스 화면을 확인합니다.')
         worker=threading.Thread(target=run_signed,daemon=True);worker.start()
 
-    signed_button=ttk.Button(signed,text='로그인된 홈택스에서 4종 받기',command=signed_download)
+    new_tab_button=ttk.Button(primary,text='Chrome 새 탭에서 4종 받기',style='Primary.TButton',command=signed_download)
+    new_tab_button.pack(side='left',padx=(0,7))
+    new_tab_button._q.setDefault(True)
+    signed_button=ttk.Button(primary,text='로그인된 홈택스에서 4종 받기',command=lambda:signed_download(False))
     signed_button.pack(side='left',padx=(0,7))
     folder_button=ttk.Button(signed,text='Chrome 다운로드 폴더 선택',command=choose_downloads)
     folder_button.pack(side='left',padx=(0,7))
@@ -234,7 +238,7 @@ def open_hometax(parent,root_path,initial_year,initial_month,center,open_file):
         try:
             folder=year_folder(root_path,year.get())/f'{int(month.get())}월';folder.mkdir(parents=True,exist_ok=True);open_file(folder)
         except Exception as e:messagebox.showerror('폴더 열기',str(e),parent=window)
-    ttk.Button(buttons,text='월 폴더 열기',command=open_folder).pack(side='right')
+    ttk.Button(primary,text='월 폴더 열기',command=open_folder).pack(side='right')
     def close():
         nonlocal closing
         if worker and worker.is_alive():closing=True;stop.set();clear_commands();commands.put(('close',None));status.set('작업을 종료하고 있습니다…');return

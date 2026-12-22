@@ -99,10 +99,11 @@ def popup_total(page):
 
 
 class SignedInDownloader(DownloadBatch):
-    def __init__(self, screen, folder, stop, progress):
+    def __init__(self, screen, folder, stop, progress, *, new_tab=False):
         super().__init__(stop, progress)
         self.screen = screen
         self.folder = Path(folder)
+        self.new_tab = new_tab
         self.started = False
         self.last_page = None
 
@@ -122,13 +123,13 @@ class SignedInDownloader(DownloadBatch):
         except Exception:
             return None
 
-    def wait(self, condition, hint, timeout=20):
+    def wait(self, condition, hint, timeout=20, *, login=False):
         deadline = time.monotonic()+timeout
         while True:
             self.check()
             try:
-                self.last_page = page = self.screen.read()
-                if condition(page):
+                self.last_page = page = self.screen.read(login=True) if login else self.screen.read()
+                if page is not None and condition(page):
                     self.check()
                     return page
             except Exception as exc:
@@ -137,21 +138,30 @@ class SignedInDownloader(DownloadBatch):
                     raise
             if time.monotonic() >= deadline:
                 raise DownloadError(hint)
-            time.sleep(.25)
+            time.sleep(.8 if login else .25)
 
     @staticmethod
     def form(page):
+        # A missing label in the other direction must not block the current report.
+        # Each requested option is still verified immediately before submitting.
         return (POPUP not in compact(page.text) and page.find('월별', True)
-                and page.find('매입', True) and page.find('매출', True)
+                and (page.find('매입', True) or page.find('매출', True))
                 and page.find('조회'))
 
     def navigate(self):
         if self.started:
             self.wait(self.form, '홈택스 합계표 조회 화면을 확인하세요.')
             return
-        self.step('로그인된 홈택스 확인')
-        self.screen.select_window()
-        self.wait(lambda p:p.find('로그아웃'), '홈택스 로그인과 대상 사업자를 확인하세요.', 10)
+        if self.new_tab:
+            self.step('Chrome 새 탭에서 홈택스 여는 중')
+            self.screen.open_home(self.check)
+            self.step('홈택스 로그인 확인 중 · 로그인이 필요하면 새 탭에서 로그인하고 사업자를 선택하세요')
+            self.wait(lambda p:p.find('로그아웃'), '로그인 대기 시간이 지났습니다. 로그인 후 열린 탭에서 다시 시작하세요.',
+                      300, login=True)
+        else:
+            self.step('로그인된 홈택스 확인')
+            self.screen.select_window()
+            self.wait(lambda p:p.find('로그아웃'), '홈택스 로그인과 대상 사업자를 확인하세요.', 10)
         hint = '홈택스에서 합계표 조회를 직접 열어 주세요. 열리면 자동으로 계속합니다.'
         for name in ('나의 메뉴', '합계표 조회'):
             self.step(name+' 확인 · '+hint)
@@ -173,7 +183,7 @@ class SignedInDownloader(DownloadBatch):
         for label in labels:
             self.step(kind+' · '+label+' 선택')
             hint = '화면에서 '+label+' 항목을 찾지 못했습니다.'
-            page = self.wait(lambda p:p.find(label, True), hint)
+            page = self.wait(lambda p:p.find(label, True) or p.selected(label), hint)
             if not page.selected(label):
                 page.radio(label)
                 self.wait(lambda p:p.selected(label), label+' 선택 상태를 확인할 수 없습니다.')
@@ -213,8 +223,8 @@ class SignedInDownloader(DownloadBatch):
             page.click('취소')
 
 
-def download_signed_in(root, year, month, folder, stop, progress):
+def download_signed_in(root, year, month, folder, stop, progress, *, new_tab=True):
     if not Path(folder).is_dir():
         raise DownloadError('Chrome에 설정된 다운로드 폴더를 선택하세요.')
     with desktop() as screen:
-        return SignedInDownloader(screen, folder, stop, progress).run(root, year, month)
+        return SignedInDownloader(screen, folder, stop, progress, new_tab=new_tab).run(root, year, month)

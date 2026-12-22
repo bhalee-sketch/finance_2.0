@@ -11,7 +11,7 @@ def radio_name(name):
         '전자계산서': ('전자계산서', '계산서', '전자계산서(면세)'),
     }.get(name, (name,))
     choices = '|'.join(r'\s*'.join(map(re.escape, label)) for label in labels)
-    prefix = r'(?:(?:전자\(세금\)계산서구분|계산서구분|계산서종류|종류|매입매출구분|매출매입구분|조회구분|조회기간)\s*[:：]?\s*)?'
+    prefix = r'[*＊]?\s*(?:(?:분류|구분|작성일자|전자\(세금\)계산서구분|계산서구분|계산서종류|종류|매입매출구분|매출매입구분|조회구분|조회기간)\s*[:：]?\s*)?'
     return re.compile(r'^\s*'+prefix+'(?:'+choices+r')(?:\s*선택(?:됨)?)?\s*$')
 
 
