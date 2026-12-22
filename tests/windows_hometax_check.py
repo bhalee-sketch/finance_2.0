@@ -1,6 +1,7 @@
 """Exercise the Windows accessibility adapter in an isolated Chrome with a local invoice form."""
 import base64
 import io
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
@@ -86,20 +87,52 @@ def fixture(folder):
     return page
 
 
+def serve_fixture(folder):
+    page = fixture(folder)
+    files = {f'/{i}.xlsx':base64.b64decode(workbook(kind)) for i,kind in enumerate(KINDS)}
+    html = page.read_text(encoding='utf-8')
+    start = html.index(' const a=document.createElement(')
+    end = html.index('function resetView()',start)
+    html = html[:start]+' location.href="/"+Object.keys(files).indexOf(chosen)+".xlsx"; }'+html[end:]
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path == '/':
+                self.send_response(200)
+                self.send_header('Content-Type','text/html; charset=utf-8')
+                data = html.encode()
+            elif self.path in files:
+                self.server.requested.append(self.path)
+                self.send_response(200)
+                self.send_header('Content-Disposition','attachment; filename="report'+self.path[1:]+'"')
+                self.send_header('Content-Type','application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+                data = files[self.path]
+            else:
+                self.send_error(404)
+                return
+            self.send_header('Content-Length', str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+    server = ThreadingHTTPServer(('127.0.0.1', 0),Handler)
+    server.requested = []
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server
+
+
 def check_windows(folder):
     chrome = Path(os.environ['ProgramFiles'])/'Google/Chrome/Application/chrome.exe'
     downloads = folder/'downloads'
     downloads.mkdir()
-    page = fixture(folder)
+    server = serve_fixture(folder)
+    url = f'http://127.0.0.1:{server.server_port}/'
     profile = folder/'test-profile'
     config = profile/'Default'/'Preferences'
     config.parent.mkdir(parents=True)
     config.write_text(json.dumps({'download':{'default_directory':str(downloads),'prompt_for_download':False}}))
     proc = subprocess.Popen([str(chrome), '--no-first-run', '--no-default-browser-check',
-                             '--user-data-dir='+str(profile),page.as_uri()])
+                             '--user-data-dir='+str(profile),url])
     try:
         # Only this temporary local fixture can be selected, never a real Chrome tab.
-        with patch('hometax_desktop.is_hometax', lambda url:url==page.as_uri()), desktop() as screen:
+        with patch('hometax_desktop.is_hometax', lambda address:address==url), desktop() as screen:
             deadline = time.monotonic()+20
             while True:
                 try:
@@ -117,19 +150,26 @@ def check_windows(folder):
             def report_failure(folder, exc):
                 raise exc
             batch.save_diagnostic = report_failure
-            results = batch.run(folder/'settings',2026,11)
+            from hometax_chrome import receive
+            from functools import partial
+            with patch('hometax_chrome.receive', partial(receive, timeout=15)):
+                results = batch.run(folder/'settings',2026,11)
             for kind, state, message in results:
                 if state != '저장 완료':
                     info = next((folder/'settings').rglob('화면진단.json'), None)
                     detail = json.loads(info.read_text(encoding='utf-8')) if info else {}
                     raise RuntimeError(f'{kind}: {state} {message} {detail}')
-                assert Path(message).read_bytes() == (downloads/(kind+'.xlsx')).read_bytes()
+                original = downloads/f'report{KINDS.index(kind)}.xlsx'
+                assert Path(message).read_bytes() == original.read_bytes()
             print('HomeTax Chrome UIA: 4/4')
     except Exception as exc:
         import traceback
         detail = ' | '.join(traceback.format_exc().splitlines()[-10:])
-        raise RuntimeError('UIA check: '+detail+' '+repr(exc)) from exc
+        info = (server.requested, [file.suffix for file in downloads.iterdir()])
+        raise RuntimeError('UIA check: '+detail+' Requests and downloads: '+repr(info)) from exc
     finally:
+        server.shutdown()
+        server.server_close()
         if proc.poll() is None:
             proc.terminate()
             proc.wait(timeout=10)
