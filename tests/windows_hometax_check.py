@@ -114,6 +114,9 @@ def check_windows(folder):
             form = batch.wait(lambda p:p.selected('전자세금계산서'), 'initial selection not recognized', 5)
             form.radio('전자계산서')
             batch.wait(lambda p:p.selected('전자계산서'), 'selection did not change', 5)
+            def report_failure(folder, exc):
+                raise exc
+            batch.save_diagnostic = report_failure
             results = batch.run(folder/'settings',2026,11)
             for kind, state, message in results:
                 if state != '저장 완료':
@@ -125,7 +128,7 @@ def check_windows(folder):
     except Exception as exc:
         import traceback
         detail = ' | '.join(traceback.format_exc().splitlines()[-10:])
-        raise RuntimeError('UIA check: '+detail) from exc
+        raise RuntimeError('UIA check: '+detail+' '+repr(exc)) from exc
     finally:
         if proc.poll() is None:
             proc.terminate()

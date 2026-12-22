@@ -5,6 +5,7 @@ from contextlib import contextmanager
 import os
 from pathlib import Path
 import re
+import time
 
 from hometax_controls import control_name, radio_name
 from hometax_download import DownloadError, is_hometax
@@ -269,21 +270,28 @@ class Page:
         if current == number:
             return
         self.screen.guard(self.doc, node)
-        expand = self.screen.pattern(node, 'ExpandCollapse')
-        if expand:
-            expand.Expand()
-        options = node.FindAll(DESCENDANTS, self.screen.condition(ITEM, MENU_ITEM))
-        choices = [n for n in elements(options) if compact(n.CurrentName).rstrip(unit).lstrip('0') == str(number)]
-        if len(choices) != 1:
-            if expand:
-                expand.Collapse()
+        # Chrome can expose the list items even when the select is collapsed.
+        # Opening a native picker can replace those nodes asynchronously.
+        def choices():
+            options = node.FindAll(DESCENDANTS, self.screen.condition(ITEM, MENU_ITEM))
+            return [n for n in elements(options) if compact(n.CurrentName).rstrip(unit).lstrip('0') == str(number)]
+
+        found = choices()
+        if not found:
+            expand = self.screen.pattern(node, 'ExpandCollapse')
+            if expand and expand.CurrentExpandCollapseState == 0:
+                expand.Expand()
+                for _ in range(8):
+                    time.sleep(.1)
+                    found = choices()
+                    if found:
+                        break
+        if len(found) != 1:
             raise DownloadError(f'Chrome에서 {number}{unit}을 직접 선택한 뒤 다시 시작하세요.')
-        option = choices[0]
+        option = found[0]
         self.screen.guard(self.doc, option)
         selection = self.screen.pattern(option, 'SelectionItem')
         if selection:
             selection.Select()
         else:
             self.screen.invoke(option)
-        if expand and expand.CurrentExpandCollapseState == 1:
-            expand.Collapse()
