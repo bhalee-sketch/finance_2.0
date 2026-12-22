@@ -24,7 +24,7 @@ class OneTimePassword:
 
 def certificate_flags(text,owner=OWNER,expiry=EXPIRY):
     text=unicodedata.normalize('NFKC',text)
-    owner_pattern=r'\s*'.join(map(re.escape,owner))+r'(?=\s|[()\[\]]|$)'
+    owner_pattern=r'(?<!\w)'+r'\s*'.join(map(re.escape,owner))+r'(?=\s|[()\[\]]|$)'
     owner_match=re.search(owner_pattern,text) is not None
     year,month,day=map(int,expiry.split('-'))
     date_pattern=rf'(?<!\d){year}\s*[-./년]\s*0?{month}\s*[-./월]\s*0?{day}(?:일)?(?!\d)'

@@ -133,7 +133,7 @@ class ChromeScreen:
             self.cache.AddProperty(prop)
         self.document_type = self.condition(DOCUMENT)
         self.controls = self.condition(*ACTIONS, COMBO, RADIO, TEXT)
-        self.login_controls = self.condition(*ACTIONS, COMBO, RADIO, TEXT, DATA_ITEM)
+        self.login_controls = self.condition(*ACTIONS, COMBO, RADIO, TEXT, DATA_ITEM, ITEM)
 
     def condition(self, *types):
         conditions = [self.api.CreatePropertyCondition(CONTROL_TYPE, t) for t in types]
@@ -423,6 +423,7 @@ class Page:
     def __init__(self, screen, doc, nodes):
         self.screen, self.doc = screen, doc
         self.nodes = nodes
+        self.certificate_checks = {}
         self._names = {}
         self.text = ' '.join(n.CachedName or '' for n in nodes if n.CachedControlType == TEXT)
         self.combos = []
@@ -444,32 +445,74 @@ class Page:
     def certificate_row(self):
         """Find one visible certificate row, without matching dates elsewhere on the page."""
         rows = []
+        date_cells = 0
         for cell in self.nodes:
-            if (cell.CachedControlType not in (TEXT, DATA_ITEM) or cell.CachedIsOffscreen
+            if (cell.CachedControlType not in (TEXT, DATA_ITEM, ITEM, LINK) or cell.CachedIsOffscreen
                     or not certificate_flags(cell.CachedName or '')['expiry_matches']):
                 continue
+            date_cells += 1
             row = cell
             while row and row.CurrentControlType != DOCUMENT:
-                if row.CurrentControlType == DATA_ITEM or row.CurrentAriaRole == 'row':
-                    if not any(self.screen.api.CompareElements(r, row) for r in rows):
-                        texts = row.FindAll(DESCENDANTS, self.screen.condition(TEXT))
-                        label = ' '.join([row.CurrentName or ''] + [n.CurrentName or '' for n in elements(texts)])
-                        if all(certificate_flags(label).values()):
-                            rows.append(row)
+                # Chrome can expose both the cells and the enclosing row as DataItems.
+                # Never combine the expiry of one certificate with a sibling's owner.
+                role = row.CurrentAriaRole
+                if role in ('grid', 'table', 'list', 'listbox'):
                     break
+                if (role == 'row' or (row.CurrentControlType in (DATA_ITEM, ITEM)
+                                      and role not in ('cell', 'gridcell', 'rowheader'))):
+                    if any(self.screen.api.CompareElements(r, row) for r in rows):
+                        break
+                    cells = row.FindAll(DESCENDANTS, self.screen.condition(TEXT, DATA_ITEM, LINK, BUTTON))
+                    label = ' '.join([row.CurrentName or ''] + [n.CurrentName or '' for n in elements(cells)])
+                    if all(certificate_flags(label).values()):
+                        rows.append(row)
+                        break
+                    if role == 'row':
+                        break
                 row = self.screen.api.RawViewWalker.GetParentElement(row)
+        self.certificate_checks.update(expiry_candidates=date_cells, matching_rows=len(rows))
         if len(rows) > 1:
             raise DownloadError('일치하는 인증서가 여러 개입니다. Chrome에서 직접 선택해 주세요.')
         return rows[0] if rows else None
 
+    def certificate_owner_controls(self, row):
+        cells = row.FindAll(DESCENDANTS, self.screen.condition(DATA_ITEM, LINK, BUTTON, RADIO, TEXT))
+        return [cell for cell in elements(cells) if not cell.CurrentIsOffscreen
+                and certificate_flags(cell.CurrentName or '')['owner_matches']]
+
+    def certificate_selected(self, row):
+        for node in [row, *self.certificate_owner_controls(row)]:
+            selection = self.screen.pattern(node, 'SelectionItem')
+            if selection and selection.CurrentIsSelected:
+                return True
+            if 'selected=true' in compact(node.CurrentAriaProperties).lower().split(';'):
+                return True
+            legacy = self.screen.pattern(node, 'LegacyIAccessible')
+            if legacy and legacy.CurrentState & 2:  # STATE_SYSTEM_SELECTED
+                return True
+        return False
+
     def select_certificate(self, row):
         self.screen.guard(self.doc, row, navigation=True)
+        if self.certificate_selected(row):
+            return
         selection = self.screen.pattern(row, 'SelectionItem')
         if selection:
-            if not selection.CurrentIsSelected:
-                selection.Select()
-        else:
-            self.screen.invoke(row)
+            selection.Select()
+            return
+        # Some certificate tables attach the action to the owner cell only.
+        for cell in self.certificate_owner_controls(row):
+            action = self.screen.pattern(cell, 'SelectionItem')
+            if action:
+                self.screen.guard(self.doc, cell, navigation=True)
+                action.Select()
+                return
+            invoke = self.screen.pattern(cell, 'Invoke')
+            if invoke:
+                self.screen.guard(self.doc, cell, navigation=True)
+                invoke.Invoke()
+                return
+        self.screen.invoke(row)
 
     def certificate_form(self, expected_row):
         row = self.certificate_row()
@@ -477,33 +520,39 @@ class Page:
             return None
         # Only use a protected edit and a single confirm in the same certificate
         # container. Never type via the keyboard or copy a secret to the clipboard.
-        selection = self.screen.pattern(row, 'SelectionItem')
-        selected = (selection and selection.CurrentIsSelected or
-                    'selected=true' in (row.CurrentAriaProperties or '').split(';'))
-        if not selected:
-            legacy = self.screen.pattern(row, 'LegacyIAccessible')
-            selected = legacy and legacy.CurrentState & 2  # STATE_SYSTEM_SELECTED
+        selected = self.certificate_selected(row)
+        self.certificate_checks['selected'] = selected
         if not selected:
             return None
         parent = self.screen.api.RawViewWalker.GetParentElement(row)
         while parent and parent.CurrentControlType != DOCUMENT:
+            boundary = (parent.CurrentAriaRole in ('dialog','alertdialog')
+                        or compact(parent.CurrentName) == '인증서선택창')
             edits = parent.FindAll(DESCENDANTS, self.screen.condition(EDIT))
             fields = [n for n in elements(edits) if n.CurrentIsPassword and not n.CurrentIsOffscreen]
+            self.certificate_checks['protected_fields'] = len(fields)
             if fields:
                 if len(fields) != 1 or not fields[0].CurrentIsEnabled:
                     return None
                 buttons = parent.FindAll(DESCENDANTS, self.screen.condition(BUTTON, LINK))
                 submit = [n for n in elements(buttons) if not n.CurrentIsOffscreen
                           and compact(n.CurrentName) == '확인']
+                self.certificate_checks['confirm_buttons'] = len(submit)
+                if not submit and not boundary:
+                    parent = self.screen.api.RawViewWalker.GetParentElement(parent)
+                    continue
                 if len(submit) != 1:
                     return None
                 field = fields[0]
                 for node in (row, field, submit[0]):
                     self.screen.guard(self.doc, node)
                 value = self.screen.pattern(field, 'Value')
-                if not value or value.CurrentIsReadOnly:
+                self.certificate_checks['writable'] = bool(value and not value.CurrentIsReadOnly)
+                if not self.certificate_checks['writable']:
                     return None
                 return field, value, submit[0]
+            if boundary:
+                return None
             parent = self.screen.api.RawViewWalker.GetParentElement(parent)
         return None
 
@@ -516,11 +565,18 @@ class Page:
         self.screen.guard(self.doc, field)
         try:
             value.SetValue(secret.take())
+            self.certificate_checks['input_sent'] = True
+            check()
+            verified = self.certificate_form(row)
+            if (not verified or not self.screen.api.CompareElements(field, verified[0])
+                    or not self.screen.api.CompareElements(submit, verified[2])):
+                raise DownloadError('비밀번호 입력 후 인증서 선택 또는 확인 버튼이 변경되었습니다.')
             check()
             self.screen.guard(self.doc, submit)
             if not submit.CurrentIsEnabled:
                 raise DownloadError('인증서 확인 버튼이 비활성 상태입니다.')
             self.screen.invoke(submit)
+            self.certificate_checks['confirm_sent'] = True
         except Exception:
             try:
                 self.screen.guard(self.doc, field)

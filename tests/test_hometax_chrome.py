@@ -664,7 +664,7 @@ def test_desktop_certificate_identity_and_protected_input(case):
     field=Mock(CurrentIsPassword=case!='unprotected',CurrentIsEnabled=True,CurrentIsOffscreen=False)
     submit=Mock(CurrentControlType=BUTTON,CurrentIsOffscreen=False,CurrentName='확인',CurrentIsEnabled=True)
     value=Mock(CurrentIsReadOnly=case=='readonly')
-    parent=Mock(CurrentControlType=50026)
+    parent=Mock(CurrentControlType=50026,CurrentName='')
     parent.FindAll.side_effect=lambda scope,types:uia_array(field if EDIT in types else submit)
     screen.api.RawViewWalker.GetParentElement.side_effect={original:parent,parent:doc}.get
     patterns={'SelectionItem':Mock(CurrentIsSelected=case!='unselected'),'Value':value}
@@ -1176,3 +1176,90 @@ def test_login_tab_wait_is_bounded_cancellable_and_does_not_apply_to_download(tm
     monkeypatch.setattr(ht.time,'sleep',lambda _:stop.set())
     with pytest.raises(DownloadError,match='사용자가 중단'):
         worker.wait(lambda p:True,'대기',login=True)
+
+
+@pytest.mark.parametrize('case', ['second','reordered','no-selection','changed','outside','duplicate','untrusted'])
+def test_certificate_cells_and_separate_dialog_footer(case):
+    from hometax_desktop import Page, DATA_ITEM, DOCUMENT, BUTTON, EDIT
+    from hometax_login import OWNER, EXPIRY
+    screen=Mock()
+    screen.api.CompareElements.side_effect=lambda a,b:a is b
+    screen.condition=lambda *roles:roles
+    def node(role,name='',aria=''):
+        return Mock(CurrentControlType=role,CachedControlType=role,CurrentName=name,CachedName=name,
+                    CurrentAriaRole=aria,CurrentAriaProperties='',CachedIsOffscreen=False,
+                    CurrentIsOffscreen=False,CurrentIsEnabled=True)
+    doc=node(DOCUMENT)
+    outer=node(50026)
+    dialog=node(50026,'인증서 선택창','dialog')
+    body=node(50026)
+    submit=node(BUTTON,'확인')
+    cancel=node(BUTTON,'취소')
+    field=node(EDIT,'인증서 비밀번호 입력')
+    field.CurrentIsPassword=True
+    value=Mock(CurrentIsReadOnly=False)
+    parents={body:dialog,dialog:outer,outer:doc,field:body,submit:dialog}
+    screen.api.RawViewWalker.GetParentElement.side_effect=parents.get
+    body.FindAll.side_effect=lambda scope,types:uia_array(field) if EDIT in types else uia_array()
+    def controls(scope,types):
+        if EDIT in types:
+            return uia_array(field)
+        return uia_array(cancel) if case=='outside' else uia_array(submit,cancel)
+    dialog.FindAll.side_effect=controls
+    outer.FindAll.side_effect=lambda scope,types:uia_array(field if EDIT in types else submit)
+    nodes=[]
+    def certificate(owner,date):
+        row=node(50026,aria='row')
+        label=node(DATA_ITEM,owner,'gridcell')
+        expiry=node(DATA_ITEM,date,'gridcell')
+        row.FindAll.return_value=uia_array(label,expiry)
+        parents.update({label:row,expiry:row,row:body})
+        nodes.extend([label,expiry])
+        return row,label
+    first,personal=certificate('개인(테스트)','2027-01-19')
+    personal.CurrentAriaProperties='selected=true'
+    target,owner=certificate(OWNER+'(HADO...',EXPIRY)
+    certificate(OWNER+'(HAND...','2027-07-15')
+    certificate('다른'+OWNER+'(기관)',EXPIRY)
+    if case=='duplicate':
+        certificate(OWNER,EXPIRY)
+    if case=='reordered':
+        nodes[:]=nodes[4:]+nodes[:4]
+    action=Mock()
+    def select():
+        personal.CurrentAriaProperties='selected=false'
+        if case!='no-selection':
+            owner.CurrentAriaProperties='selected=true'
+    action.Invoke.side_effect=select
+    if case=='changed':
+        value.SetValue.side_effect=lambda text:setattr(owner,'CurrentAriaProperties','selected=false')
+    if case=='untrusted':
+        def guard(doc,node,**kwargs):
+            if node is field:
+                raise ht.UnverifiedFrame('출처 미확인')
+        screen.guard.side_effect=guard
+    patterns={(owner,'Invoke'):action,(field,'Value'):value}
+    screen.pattern.side_effect=lambda node,name:patterns.get((node,name))
+    page=Page(screen,doc,nodes)
+    if case=='duplicate':
+        with pytest.raises(DownloadError,match='여러 개'):
+            page.certificate_row()
+        action.Invoke.assert_not_called()
+        return
+    assert page.certificate_row() is target
+    page.select_certificate(target)
+    action.Invoke.assert_called_once()
+    secret=OneTimePassword('test-only')
+    if case in ('second','reordered'):
+        page.submit_certificate(target,secret,Mock())
+        value.SetValue.assert_called_once_with('test-only')
+        screen.invoke.assert_called_once_with(submit)
+        assert page.certificate_checks['confirm_sent']
+    else:
+        with pytest.raises(DownloadError):
+            page.submit_certificate(target,secret,Mock())
+        screen.invoke.assert_not_called()
+        if case=='changed':
+            assert [call.args for call in value.SetValue.call_args_list]==[('test-only',),('',)]
+        else:
+            value.SetValue.assert_not_called()

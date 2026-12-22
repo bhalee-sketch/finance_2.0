@@ -166,12 +166,13 @@ class SignedInDownloader(DownloadBatch):
         self.request_password = request_password
         self.login_stage = None
         self.certificate_status = None
+        self.certificate_checks = {}
         self.started = False
         self.last_page = None
         self.sort_status = None
 
     def save_diagnostic(self, folder, error):
-        # 버튼 개수만 기록한다. 페이지 본문, 파일명, URL, 입력값은 수집하지 않는다.
+        # 단계와 개수, 확인 여부만 기록한다. 인증서 정보나 입력값은 저장하지 않는다.
         try:
             info = {'stage': self.stage, 'error': type(error).__name__,
                     'mode': self.mode}
@@ -182,6 +183,8 @@ class SignedInDownloader(DownloadBatch):
                 info['login_stage'] = self.login_stage
             if self.certificate_status:
                 info['certificate_status'] = self.certificate_status
+            if self.certificate_checks:
+                info['certificate_checks'] = self.certificate_checks
             if self.sort_status:
                 info['partner_sort'] = self.sort_status
             if self.last_page is not None:
@@ -361,6 +364,10 @@ class SignedInDownloader(DownloadBatch):
             message = f'{self.stage} 중 자동 입력이 중단되었습니다. Chrome에서 직접 로그인하면 이어서 받습니다'
         finally:
             secret.clear()
+            # Keep the last certificate checks even if a later login poll replaces the page.
+            checks = getattr(self.last_page, 'certificate_checks', None)
+            if isinstance(checks, dict):
+                self.certificate_checks = {k:v for k,v in checks.items() if type(v) in (int,bool)}
         self.step(message)
         self.wait(self.session_active, '로그인 대기 시간이 지났습니다. 로그인 후 다시 시작하세요.',
                   300, login=True)
