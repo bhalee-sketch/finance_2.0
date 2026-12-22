@@ -900,8 +900,74 @@ def test_registration_sort_uses_only_detail_dropdown_and_matching_confirm():
     assert Page(screen,doc,[confirm]+nodes[:-1]).sort_confirmation() is None
     with pytest.raises(DownloadError,match='여러 개'):
         Page(screen,doc,nodes+[item(BUTTON,'확인')]).sort_confirmation()
+    unrelated=item(COMBO,'거래처상호')
+    assert Page(screen,doc,[unrelated]+nodes).partner_sort()[0] is sort
+    assert Page(screen,doc,nodes+[unrelated]).partner_sort()[0] is sort
     with pytest.raises(DownloadError,match='여러 개'):
-        Page(screen,doc,nodes+[item(COMBO,'거래처상호')]).choose_registration()
+        Page(screen,doc,nodes[:-1]+[unrelated,confirm]).choose_registration()
+
+
+def test_registration_choice_uses_selected_text_in_six_combo_layout():
+    from hometax_desktop import Page, COMBO, BUTTON
+    def item(role,label):
+        return Mock(CachedControlType=role,CachedName=label,CachedIsEnabled=True,CachedIsOffscreen=False)
+    screen=Mock()
+    key=item(COMBO,'정렬기준')
+    screen.value=lambda n:'01' if n is key else n.CachedName
+    name=Mock(CurrentName='거래처상호')
+    number=Mock(CurrentName='거래처등록번호')
+    key.FindAll.return_value=uia_array(name,number)
+    patterns={name:Mock(CurrentIsSelected=True),number:Mock(CurrentIsSelected=False)}
+    screen.pattern=lambda n,pattern:patterns[n] if pattern=='SelectionItem' else None
+    confirm=item(BUTTON,'확인')
+    nodes=[item(COMBO,'2026'),item(COMBO,'11'),item(COMBO,'거래처상호'),
+           item(BUTTON,'명세서 조회'),item(BUTTON,'파일내려받기'),item(BUTTON,'명세서 출력'),
+           key,item(COMBO,'오름차순'),item(COMBO,'10'),confirm]
+    page=Page(screen,Mock(),nodes)
+    assert len(page.combos)==6 and page.partner_sort()==(key,'거래처상호')
+    page.choose_registration()
+    patterns[number].Select.assert_called_once()
+    assert page.sort_confirmation() is None
+    patterns[name].CurrentIsSelected=False
+    patterns[number].CurrentIsSelected=True
+    assert page.sort_confirmation() is confirm
+    patterns[number].CurrentIsSelected=False
+    key.CachedName='거래처등록번호'
+    assert page.sort_confirmation() is None
+
+
+@pytest.mark.parametrize('reason',[ht.DetachedControl,ht.RegistrationOptionPending])
+def test_sort_retry_reacquires_dropdown_without_resubmitting(tmp_path,monkeypatch,reason):
+    monkeypatch.setattr(ht.time,'sleep',lambda seconds:None)
+    screen=Screen(tmp_path)
+    screen.state='data'
+    screen.choices={'side':'매입'}
+    screen.selected_window=True
+    stale=Mock()
+    stale.partner_sort.return_value=(Mock(),'거래처상호')
+    stale.choose_registration.side_effect=reason('화면 전환')
+    screen.read=Mock(side_effect=[stale,screen,screen,screen])
+    batch=ht.SignedInDownloader(screen,tmp_path,threading.Event(),Mock())
+    batch.sort_purchases('매입계산서')
+    assert screen.actions==['거래처등록번호','확인']
+
+
+def test_missing_registration_options_diagnosed_without_exposing_values(tmp_path,monkeypatch):
+    import json
+    monkeypatch.setattr(ht.time,'sleep',lambda seconds:None)
+    screen=Mock(combos=[(None,'private-value')])
+    screen.read.return_value=screen
+    screen.partner_sort.return_value=(Mock(),'거래처상호')
+    screen.choose_registration.side_effect=ht.RegistrationOptionPending('private-message')
+    screen.matches.return_value=[]
+    batch=ht.SignedInDownloader(screen,tmp_path,threading.Event(),Mock())
+    with pytest.raises(DownloadError,match='거래처등록번호') as error:
+        batch.sort_purchases('매입세금계산서')
+    assert screen.choose_registration.call_count==3
+    screen.click.assert_not_called()
+    data=batch.save_diagnostic(tmp_path,error.value).read_text(encoding='utf-8')
+    assert json.loads(data)['partner_sort']=='options_missing'
+    assert 'private-' not in data
 
 
 def test_missing_registration_choice_stops_before_file_request(tmp_path,monkeypatch):
@@ -999,3 +1065,108 @@ def test_logged_out_asks_once_before_first_login_action(tmp_path,monkeypatch,exi
     prompt.assert_called_once_with()
     assert screen.open_home.call_count==int(not existing)
     assert screen.submits==1 and secret.take()==''
+
+
+class StorageChooser(CertificateScreen):
+    def __init__(self, folder):
+        super().__init__(folder)
+        self.state='storage'
+        self.refreshes=0
+
+    def find(self,name,radio=False):
+        if self.state=='storage':
+            return name=='하드디스크 이동식'
+        return super().find(name,radio)
+
+    def click(self,name):
+        if name=='하드디스크 이동식':
+            self.refreshes+=1
+            raise ht.UnverifiedFrame('확인되지 않은 내부 화면')
+        return super().click(name)
+
+
+def test_storage_frame_pending_rechecks_certificate_list_before_manual_fallback(tmp_path, monkeypatch):
+    class Loading(StorageChooser):
+        def read(self, *, login=False):
+            if self.state=='storage' and self.refreshes==2:
+                self.state='cert'
+            return super().read(login=login)
+    monkeypatch.setattr(ht.time,'sleep',lambda _:None)
+    secret=OneTimePassword('test-only')
+    progress=[]
+    screen=Loading(tmp_path)
+    worker=ht.SignedInDownloader(screen,tmp_path,threading.Event(),progress.append,request_password=lambda:secret)
+    worker.navigate()
+    assert screen.refreshes==2 and screen.submits==1
+    assert worker.certificate_status=='submitted'
+    assert any('지정 공동인증서 선택' in step for step in progress)
+    assert any('비밀번호 입력 및 로그인' in step for step in progress)
+    assert secret.take()=='' and 'test-only' not in str(progress)
+    assert screen.actions==['나의 메뉴','합계표 조회']
+
+
+def test_unverified_storage_waits_for_manual_login_and_original_tab(tmp_path,monkeypatch):
+    monkeypatch.setattr(ht.time,'sleep',lambda _:None)
+    secret=OneTimePassword('private-test-value')
+    progress=[]
+    class Manual(StorageChooser):
+        paused=0
+        def read(self, *, login=False):
+            if self.state=='storage' and any('직접 로그인' in item for item in progress):
+                assert secret.take()==''
+                assert not self.actions
+                if self.paused<2:
+                    self.paused+=1
+                    raise ht.TabInactive('홈택스 탭 미선택')
+                self.state='home'
+            return super().read(login=login)
+    screen=Manual(tmp_path)
+    worker=ht.SignedInDownloader(screen,tmp_path,threading.Event(),progress.append,request_password=lambda:secret)
+    worker.navigate()
+    assert worker.certificate_status=='storage_unverified'
+    assert screen.paused==2 and screen.submits==0
+    assert screen.actions==['나의 메뉴','합계표 조회']
+    assert sum('처음 열었던' in step for step in progress)==1
+    assert 'private-test-value' not in str(progress)
+
+
+def test_login_only_recovers_same_tab_id_and_rechecks_document():
+    screen=ChromeScreen(Mock(),Mock())
+    window=Mock()
+    old=Mock(CurrentIsSelected=False)
+    unrelated=Mock(CurrentIsSelected=True)
+    restored=Mock(CurrentIsSelected=True)
+    doc=Mock(CurrentIsOffscreen=False)
+    doc.FindAllBuildCache.return_value=uia_array()
+    window.FindFirst.return_value=doc
+    screen.bind(window,doc,old,(5,1))
+    screen.tab_selected=lambda tab:tab.CurrentIsSelected
+    screen.active_window=Mock(return_value=window)
+    screen.value=Mock(return_value=HOME)
+    screen.browser_tabs=Mock(return_value={(5,2):unrelated})
+    with pytest.raises(ht.TabInactive):
+        screen.read(login=True)
+    screen.active_window.assert_not_called()
+    screen.browser_tabs.return_value={(5,1):restored}
+    with pytest.raises(ht.TabInactive):
+        screen.read()
+    screen.value.return_value='https://example.org/'
+    assert screen.read(login=True) is None
+    doc.FindAllBuildCache.assert_not_called()
+    screen.value.return_value=HOME
+    assert screen.read(login=True).doc is doc and screen.tab is restored
+    screen.browser_tabs.assert_called_with(window)
+
+
+def test_login_tab_wait_is_bounded_cancellable_and_does_not_apply_to_download(tmp_path,monkeypatch):
+    screen=Mock()
+    screen.read.side_effect=ht.TabInactive('다른 탭')
+    stop=threading.Event()
+    worker=ht.SignedInDownloader(screen,tmp_path,stop,Mock())
+    with pytest.raises(ht.TabInactive):
+        worker.wait(lambda p:True,'대기')
+    with pytest.raises(DownloadError,match='처음 열었던'):
+        worker.wait(lambda p:True,'대기',timeout=0,login=True)
+    monkeypatch.setattr(ht.time,'sleep',lambda _:stop.set())
+    with pytest.raises(DownloadError,match='사용자가 중단'):
+        worker.wait(lambda p:True,'대기',login=True)

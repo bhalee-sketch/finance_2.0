@@ -33,12 +33,14 @@ HTML = """<!doctype html><meta charset="UTF-8"><title>홈택스 UI test</title>
 <label><input type="radio" name="period">월별</label>
 <select id="year"><option>2025년</option><option>2026년</option></select>
 <select id="month"><option>1월</option><option>11월</option></select>
+<select aria-label="별도 목록"><option>거래처상호</option></select>
 <button onclick="query()">조회</button>
 <div id="result" hidden>거래기간 : 2026.11.01 ~ 2026.11.30
 <button onclick="openDetails()">명세서 조회</button>
 <button id="file" onclick="if(ready)show('popup');else resetView()">파일내려받기</button>
+<button onclick="resetView()">명세서 출력</button>
 <div id="sortBar" hidden>
-<select id="sortKey"><option>거래처상호</option><option>거래처 등록번호</option></select>
+<select id="sortKey"><option>거래처상호</option><option>거래처등록번호</option></select>
 <select><option>오름차순</option></select>
 <select><option>10</option></select>
 <button onclick="ready=chosen.startsWith('매입') && get('sortKey').selectedIndex===1">확인</button>

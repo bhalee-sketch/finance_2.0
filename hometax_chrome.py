@@ -11,7 +11,9 @@ from itertools import islice
 
 from hometax_controls import PARTNER_NUMBERS
 from hometax_download import DownloadBatch, DownloadError, period_visible, validate_excel
-from hometax_desktop import DetachedControl, DocumentPending, MultipleHomeTaxWindows, compact, desktop
+from hometax_desktop import (DetachedControl, DocumentPending, MultipleHomeTaxWindows,
+                             RegistrationOptionPending, TabInactive, UnverifiedFrame,
+                             compact, desktop)
 from verifier import excel_rows
 
 EXCEL = {'.xls', '.xlsx', '.xlsm'}
@@ -159,8 +161,10 @@ class SignedInDownloader(DownloadBatch):
         self.mode = '자동 확인'
         self.request_password = request_password
         self.login_stage = None
+        self.certificate_status = None
         self.started = False
         self.last_page = None
+        self.sort_status = None
 
     def save_diagnostic(self, folder, error):
         # 버튼 개수만 기록한다. 페이지 본문, 파일명, URL, 입력값은 수집하지 않는다.
@@ -172,6 +176,10 @@ class SignedInDownloader(DownloadBatch):
                 info['chrome'] = discovery
             if self.login_stage:
                 info['login_stage'] = self.login_stage
+            if self.certificate_status:
+                info['certificate_status'] = self.certificate_status
+            if self.sort_status:
+                info['partner_sort'] = self.sort_status
             if self.last_page is not None:
                 info['buttons'] = {name: len(self.last_page.matches(name)) for name in
                                    ('로그인', '공동·금융인증', '공동·금융인증서', '로그아웃', '나의 메뉴',
@@ -187,13 +195,25 @@ class SignedInDownloader(DownloadBatch):
 
     def wait(self, condition, hint, timeout=20, *, login=False):
         deadline = time.monotonic()+timeout
+        paused = False
         while True:
             self.check()
             try:
                 self.last_page = page = self.screen.read(login=True) if login else self.screen.read()
+                if paused:
+                    self.progress(self.stage+'…')
+                    paused = False
                 if page is not None and condition(page):
                     self.check()
                     return page
+            except TabInactive:
+                if not login:
+                    raise
+                if not paused:
+                    self.progress('로그인 대기 중 · 처음 열었던 홈택스 탭으로 돌아오면 계속합니다.')
+                    paused = True
+                if time.monotonic() >= deadline:
+                    raise DownloadError('처음 열었던 홈택스 탭을 다시 확인할 수 없습니다. 해당 탭에서 로그인 후 다시 시도하세요.')
             except DocumentPending:
                 if time.monotonic() >= deadline:
                     raise DownloadError('선택한 홈택스 탭의 화면 갱신이 끝나지 않았습니다. '+hint)
@@ -218,8 +238,10 @@ class SignedInDownloader(DownloadBatch):
         actions = ('하드디스크 이동식', '공동·금융인증서', '공동·금융인증', '로그인')
         remaining = actions
         refreshed = False
+        storage_attempts = 0
+        self.certificate_status = 'searching'
+        self.step('홈택스 로그인 및 공동인증서 확인')
         while True:
-            self.step('홈택스 로그인 및 공동인증서 확인')
             def ready(page):
                 return (page.find('로그아웃') or page.certificate_row() is not None
                         or any(page.find(name) for name in remaining))
@@ -229,12 +251,25 @@ class SignedInDownloader(DownloadBatch):
             row = page.certificate_row()
             try:
                 if row is not None:
+                    self.certificate_status = 'matched'
                     self.step('지정 공동인증서 선택')
                     page.select_certificate(row)
                     break
                 name = next(name for name in remaining if page.find(name))
-                self.step(name+' 열기')
+                if not storage_attempts:
+                    self.step(name+' 열기')
                 page.click(name)
+            except UnverifiedFrame:
+                # The storage chooser can appear before Chrome supplies its
+                # address. Re-read the list, never interact with an unverified frame.
+                if row is not None or name != '하드디스크 이동식' or storage_attempts >= 10:
+                    raise
+                if not storage_attempts:
+                    self.step('인증서 저장 위치 확인 및 지정 공동인증서 찾기')
+                self.certificate_status = 'storage_unverified'
+                storage_attempts += 1
+                time.sleep(.8)
+                continue
             except DetachedControl:
                 if refreshed:
                     raise
@@ -242,14 +277,20 @@ class SignedInDownloader(DownloadBatch):
                 continue
             refreshed = False
             remaining = actions[:actions.index(name)]
+            if name in ('공동·금융인증서','하드디스크 이동식'):
+                self.certificate_status = 'searching'
+                self.step('지정 공동인증서 찾기')
 
-        self.step('공동인증서 선택 및 입력칸 확인')
+        self.certificate_status = 'checking_selection'
+        self.step('공동인증서 선택 및 비밀번호 입력칸 확인')
         page = self.wait(lambda p:p.find('로그아웃') or p.certificate_form(row),
                          '인증서 선택 또는 비밀번호 입력칸을 확인할 수 없습니다.', 6, login=True)
         if page.find('로그아웃'):
             return
-        self.step('공동인증서 로그인')
+        self.certificate_status = 'submitting'
+        self.step('지정 공동인증서 비밀번호 입력 및 로그인')
         page.submit_certificate(row, secret, self.check)
+        self.certificate_status = 'submitted'
 
     def connect(self):
         self.step('열린 Chrome에서 홈택스 확인')
@@ -302,6 +343,10 @@ class SignedInDownloader(DownloadBatch):
         try:
             self.check()
             self.certificate_login(secret)
+        except UnverifiedFrame:
+            self.check()
+            self.login_stage = self.stage
+            message = '인증서 창의 출처를 확인할 수 없어 자동 입력을 중지했습니다. Chrome에서 직접 로그인 후 원래 홈택스 탭으로 돌아오세요'
         except DownloadError as exc:
             self.check()
             self.login_stage = self.stage
@@ -336,6 +381,35 @@ class SignedInDownloader(DownloadBatch):
         self.wait(self.form, '홈택스에서 합계표 조회 화면을 확인한 뒤 다시 시도하세요.', 30)
         self.started = True
 
+    def sort_purchases(self, kind):
+        self.step(kind+' 거래처 정렬 목록 찾기')
+        self.sort_status = 'looking_for_dropdown'
+        for attempt in range(3):
+            page = self.wait(lambda p:p.partner_sort()[0] is not None,
+                             '매입 명세의 거래처상호 또는 거래처등록번호 목록을 확인하세요.')
+            self.step(kind+' 거래처등록번호 선택')
+            self.sort_status = 'selecting_option'
+            try:
+                page.choose_registration()
+                break
+            except (DetachedControl, RegistrationOptionPending) as exc:
+                # Only retry failures before dispatch. A refreshed detail grid
+                # can replace the dropdown while Chrome is opening it.
+                self.sort_status = 'detached' if isinstance(exc, DetachedControl) else 'options_missing'
+                if attempt == 2:
+                    raise DownloadError('명세 정렬 목록의 거래처등록번호를 선택할 수 없습니다.') from exc
+                time.sleep(.25)
+        self.step(kind+' 거래처등록번호 선택 결과 확인')
+        self.sort_status = 'verifying_selection'
+        self.wait(lambda p:p.partner_sort()[1] in PARTNER_NUMBERS,
+                  '정렬 목록이 거래처등록번호로 변경되지 않았습니다.')
+        self.step(kind+' 거래처등록번호 정렬 확인')
+        self.sort_status = 'looking_for_confirmation'
+        page = self.wait(lambda p:p.sort_confirmation(), '정렬 목록 옆의 확인 버튼을 확인하세요.')
+        self.sort_status = 'confirming'
+        page.click('확인')
+        self.sort_status = None
+
     def download_one(self, year, month, kind, staging):
         self.navigate()
         labels = ('전자세금계산서' if '세금' in kind else '전자계산서', kind[:2], '월별')
@@ -364,14 +438,7 @@ class SignedInDownloader(DownloadBatch):
         self.step(kind+' 명세서 조회')
         page.click('명세서 조회')
         if kind.startswith('매입'):
-            self.step(kind+' 거래처등록번호 선택')
-            page = self.wait(lambda p:p.partner_sort()[0] is not None,
-                             '매입 명세의 거래처상호 또는 거래처등록번호 목록을 확인하세요.')
-            page.choose_registration()
-            self.step(kind+' 거래처등록번호 정렬 확인')
-            page = self.wait(lambda p:p.sort_confirmation(),
-                             '거래처등록번호 선택과 정렬 목록 옆의 확인 버튼을 확인하세요.')
-            page.click('확인')
+            self.sort_purchases(kind)
         self.step(kind+' 파일내려받기 버튼 대기')
         page = self.wait(lambda p:p.find('파일내려받기') and
                          (kind.startswith('매출') or p.partner_sort()[1] in PARTNER_NUMBERS),
