@@ -55,7 +55,11 @@ class ChromeOriginal:
 
     def finish_move(self, target):
         """Only retire the new Chrome file after a byte-for-byte verified monthly save."""
-        for attempt in range(5):
+        # Windows may hold the first download open for a few seconds. Recheck
+        # both files from scratch on every retry, including after a failed unlink.
+        for delay in (0, .25, .5, 1, 1.5, 2):
+            if delay:
+                time.sleep(delay)
             try:
                 if (self != self.capture(self.path) or target.is_symlink()
                         or not target.is_file() or self.path.samefile(target)):
@@ -71,11 +75,11 @@ class ChromeOriginal:
                     return False
                 self.path.unlink()
                 return True
-            except PermissionError:
-                # Chrome or a virus scanner may briefly hold the download open on Windows.
-                if attempt < 4:
-                    time.sleep(.25)
-            except (OSError, DownloadError):
+            except OSError as exc:
+                if isinstance(exc, PermissionError) or getattr(exc, 'winerror', None) in (32, 33):
+                    continue
+                return False
+            except DownloadError:
                 return False
         return False
 

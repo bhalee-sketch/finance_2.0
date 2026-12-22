@@ -194,7 +194,7 @@ def test_download_retained_when_validation_or_install_fails(tmp_path,monkeypatch
         assert not destination.exists()
 
 
-@pytest.mark.parametrize('case',['replaced','different','locked','temporary_lock','same_path'])
+@pytest.mark.parametrize('case',['replaced','different','locked','temporary_lock','changed_during_lock','same_path'])
 def test_move_only_removes_exact_original_after_verified_save(tmp_path,monkeypatch,case):
     source=tmp_path/'매출명세서목록(1~1).xls'
     target=tmp_path/'홈택스매출계산서.xls'
@@ -214,14 +214,20 @@ def test_move_only_removes_exact_original_after_verified_save(tmp_path,monkeypat
         attempts=[]
         def locked(path):
             attempts.append(path)
-            if len(attempts)==1 or case=='locked':
+            if case=='changed_during_lock':
+                path.write_bytes(b'edited')
+                raise PermissionError()
+            if len(attempts)<=5 or case=='locked':
                 raise PermissionError()
             unlink(path)
         monkeypatch.setattr(ht.Path,'unlink',locked)
     assert original.finish_move(target) == (case=='temporary_lock')
     assert target.exists()
     if case=='temporary_lock':
+        assert len(attempts)==6
         assert not source.exists()
+    elif case=='changed_during_lock':
+        assert len(attempts)==1 and source.read_bytes()==b'edited'
     else:
         assert source.read_bytes()==b'report'
 
