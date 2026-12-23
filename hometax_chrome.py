@@ -20,6 +20,10 @@ EXCEL = {'.xls', '.xlsx', '.xlsm'}
 POPUP = '내려받기파일종류선택'
 
 
+class PasswordCancelled(DownloadError):
+    """User cancellation must not enter the manual login wait."""
+
+
 def downloads_folder():
     if os.name == 'nt':
         import winreg
@@ -167,6 +171,7 @@ class SignedInDownloader(DownloadBatch):
         self.login_stage = None
         self.certificate_status = None
         self.certificate_checks = {}
+        self.frame_issue = None
         self.started = False
         self.last_page = None
         self.sort_status = None
@@ -185,6 +190,8 @@ class SignedInDownloader(DownloadBatch):
                 info['certificate_status'] = self.certificate_status
             if self.certificate_checks:
                 info['certificate_checks'] = self.certificate_checks
+            if self.frame_issue:
+                info['certificate_frame'] = self.frame_issue
             if self.sort_status:
                 info['partner_sort'] = self.sort_status
             if self.last_page is not None:
@@ -240,12 +247,12 @@ class SignedInDownloader(DownloadBatch):
                 and (page.find('매입', True) or page.find('매출', True))
                 and page.find('조회'))
 
-    def certificate_login(self, secret):
-        """Run each login action at most once. Secure keypads remain under user control."""
+    def prepare_certificate(self):
+        """Check the certificate and protected field before requesting any password."""
         actions = ('하드디스크 이동식', '공동·금융인증서', '공동·금융인증', '로그인')
         remaining = actions
         refreshed = False
-        storage_attempts = 0
+        frame_attempts = 0
         self.certificate_status = 'searching'
         self.step('홈택스 로그인 및 공동인증서 확인')
         while True:
@@ -263,18 +270,18 @@ class SignedInDownloader(DownloadBatch):
                     page.select_certificate(row)
                     break
                 name = next(name for name in remaining if page.find(name))
-                if not storage_attempts:
+                if not frame_attempts:
                     self.step(name+' 열기')
                 page.click(name)
-            except UnverifiedFrame:
-                # The storage chooser can appear before Chrome supplies its
-                # address. Re-read the list, never interact with an unverified frame.
-                if row is not None or name != '하드디스크 이동식' or storage_attempts >= 10:
+            except UnverifiedFrame as exc:
+                # A guard failed before dispatch. Only re-read while Chrome is
+                # still resolving a document, never accept an unrelated origin.
+                if exc.reason == 'other_origin' or frame_attempts >= 10:
                     raise
-                if not storage_attempts:
+                if not frame_attempts:
                     self.step('인증서 저장 위치 확인 및 지정 공동인증서 찾기')
-                self.certificate_status = 'storage_unverified'
-                storage_attempts += 1
+                self.certificate_status = 'row_unverified' if row is not None else 'storage_unverified'
+                frame_attempts += 1
                 time.sleep(.8)
                 continue
             except DetachedControl:
@@ -290,14 +297,22 @@ class SignedInDownloader(DownloadBatch):
 
         self.certificate_status = 'checking_selection'
         self.step('공동인증서 선택 및 비밀번호 입력칸 확인')
-        page = self.wait(lambda p:p.find('로그아웃') or p.certificate_form(row),
-                         '인증서 선택 또는 비밀번호 입력칸을 확인할 수 없습니다.', 6, login=True)
+        retries = 0
+        def verified(page):
+            nonlocal retries
+            if page.find('로그아웃'):
+                return True
+            try:
+                return page.certificate_form(row)
+            except UnverifiedFrame as exc:
+                if exc.reason == 'other_origin' or retries >= 5:
+                    raise
+                retries += 1
+                return False
+        page = self.wait(verified, '인증서 선택 또는 비밀번호 입력칸을 확인할 수 없습니다.', 8, login=True)
         if page.find('로그아웃'):
             return
-        self.certificate_status = 'submitting'
-        self.step('지정 공동인증서 비밀번호 입력 및 로그인')
-        page.submit_certificate(row, secret, self.check)
-        self.certificate_status = 'submitted'
+        return row
 
     def connect(self):
         self.step('열린 Chrome에서 홈택스 확인')
@@ -342,18 +357,43 @@ class SignedInDownloader(DownloadBatch):
                          30, login=True)
         if self.session_active(page):
             return
-        self.step('공동인증서 비밀번호 입력 대기')
-        secret = self.request_password() if self.request_password else None
-        if secret is None:
-            raise DownloadError('공동인증서 로그인을 취소했습니다.')
+        secret = None
         message = '로그인 확인 중 · 추가 인증이나 사업자 선택이 필요하면 Chrome에서 완료하세요'
         try:
             self.check()
-            self.certificate_login(secret)
-        except UnverifiedFrame:
+            row = self.prepare_certificate()
+            if row is None:  # Chrome completed login while the chooser was loading.
+                return
+            self.certificate_status = 'ready'
+            self.step('인증서 확인 완료 · Work Space에서 비밀번호를 입력하세요')
+            secret = self.request_password() if self.request_password else None
+            if secret is None:
+                raise PasswordCancelled('공동인증서 로그인을 취소했습니다.')
+            self.check()
+            # The user may have changed tabs or certificates during the prompt.
+            # Read the original tab again. submit_certificate rechecks the row,
+            # frame and protected edit just before sending the single-use value.
+            self.last_page = page = self.screen.read(login=True)
+            if page is None:
+                raise DownloadError('인증서 창이 변경되었습니다.')
+            if self.session_active(page):
+                return
+            self.certificate_status = 'submitting'
+            self.step('지정 공동인증서 비밀번호 입력 및 로그인')
+            page.submit_certificate(row, secret, self.check)
+            self.certificate_status = 'submitted'
+        except PasswordCancelled:
+            raise
+        except UnverifiedFrame as exc:
             self.check()
             self.login_stage = self.stage
-            message = '인증서 창의 출처를 확인할 수 없어 자동 입력을 중지했습니다. Chrome에서 직접 로그인 후 원래 홈택스 탭으로 돌아오세요'
+            self.frame_issue = exc.reason
+            message = ('Chrome에서 직접 로그인해 주세요. 인증서 창의 출처를 확인할 수 없습니다. '
+                       '홈택스에서 인증서를 선택하고 비밀번호 입력 후 확인을 누르면 자동으로 이어집니다. (최대 5분)')
+        except TabInactive:
+            self.check()
+            self.login_stage = self.stage
+            message = '처음 열었던 홈택스 탭으로 돌아가 직접 로그인해 주세요. 로그인 후 자동으로 이어집니다. (최대 5분)'
         except DownloadError as exc:
             self.check()
             self.login_stage = self.stage
@@ -363,7 +403,8 @@ class SignedInDownloader(DownloadBatch):
             self.login_stage = self.stage
             message = f'{self.stage} 중 자동 입력이 중단되었습니다. Chrome에서 직접 로그인하면 이어서 받습니다'
         finally:
-            secret.clear()
+            if secret is not None:
+                secret.clear()
             # Keep the last certificate checks even if a later login poll replaces the page.
             checks = getattr(self.last_page, 'certificate_checks', None)
             if isinstance(checks, dict):

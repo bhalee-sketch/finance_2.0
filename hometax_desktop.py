@@ -39,6 +39,10 @@ class TabInactive(DownloadError):
 class UnverifiedFrame(DownloadError):
     """An inner document has no verified HomeTax origin."""
 
+    def __init__(self, message, *, reason='unavailable'):
+        super().__init__(message)
+        self.reason = reason
+
 
 class DetachedControl(DownloadError):
     """The old control disappeared before any action was dispatched."""
@@ -335,7 +339,10 @@ class ChromeScreen:
                 # entry still requires explicit HTTPS origins throughout.
                 inherited = navigation and address in ('about:blank', 'about:srcdoc')
                 if not inherited and not is_hometax(address):
-                    raise UnverifiedFrame('내부 화면의 홈택스 주소를 확인할 수 없습니다.')
+                    # Keep only the category for diagnostics, never the URL.
+                    reason = ('unavailable' if not address else
+                              'embedded' if address in ('about:blank', 'about:srcdoc') else 'other_origin')
+                    raise UnverifiedFrame('내부 화면의 홈택스 주소를 확인할 수 없습니다.', reason=reason)
             parent = self.api.RawViewWalker.GetParentElement(parent)
         raise DetachedControl('홈택스 문서에서 선택한 항목이 사라졌습니다.')
 

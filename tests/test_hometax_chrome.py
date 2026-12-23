@@ -576,15 +576,15 @@ def test_active_session_never_requests_secret(tmp_path):
 
 def test_secure_keypad_continues_manually_without_password_or_retry(tmp_path,monkeypatch):
     screen=CertificateScreen(tmp_path)
-    secret=OneTimePassword('test-only')
+    prompt=Mock()
     def manual(row):
         screen.state='home'
         return False
     screen.certificate_form=manual
     monkeypatch.setattr(ht.time,'sleep',lambda seconds:None)
-    batch=ht.SignedInDownloader(screen,tmp_path,threading.Event(),Mock(),request_password=lambda:secret)
+    batch=ht.SignedInDownloader(screen,tmp_path,threading.Event(),Mock(),request_password=prompt)
     batch.navigate()
-    assert secret.take()==''
+    prompt.assert_not_called()
     assert screen.submits==0 and screen.actions[-1]=='합계표 조회'
 
 
@@ -720,7 +720,7 @@ def test_main_download_requests_secret_on_ui_thread_and_uses_default_folder(tmp_
         root.destroy()
 
 
-def test_cancel_password_before_certificate_selection(tmp_path, monkeypatch):
+def test_cancel_password_after_certificate_selection_stops_before_submission(tmp_path, monkeypatch):
     import time
     import qt_ui as q
     import hometax_ui
@@ -742,7 +742,8 @@ def test_cancel_password_before_certificate_selection(tmp_path, monkeypatch):
             time.sleep(.01)
         prompt.assert_called_once_with(window)
         assert button.isEnabled()
-        assert not screen.actions and screen.submits==0
+        assert screen.actions==['로그인','공동·금융인증','공동·금융인증서']
+        assert screen.state=='selected' and screen.submits==0
     finally:
         root.destroy()
 
@@ -1054,15 +1055,17 @@ def test_ambiguous_windows_resolve_only_after_user_focus(tmp_path,monkeypatch):
 
 
 @pytest.mark.parametrize('existing',[True,False])
-def test_logged_out_asks_once_before_first_login_action(tmp_path,monkeypatch,existing):
+def test_logged_out_asks_once_only_after_certificate_form_verified(tmp_path,monkeypatch,existing):
     screen=CertificateScreen(tmp_path)
     screen.select_window=Mock(return_value=existing)
     screen.selected_window=existing
     screen.open_home=Mock(wraps=screen.open_home)
     monkeypatch.setattr(ht.time,'sleep',lambda seconds:None)
     secret=OneTimePassword('test-only')
+    screen.certificate_form=Mock(wraps=screen.certificate_form)
     def ask():
-        assert screen.actions==[]
+        assert screen.actions==['로그인','공동·금융인증','공동·금융인증서']
+        screen.certificate_form.assert_called_once_with(screen.row)
         assert screen.selected_window
         return secret
     prompt=Mock(side_effect=ask)
@@ -1113,13 +1116,13 @@ def test_storage_frame_pending_rechecks_certificate_list_before_manual_fallback(
 
 def test_unverified_storage_waits_for_manual_login_and_original_tab(tmp_path,monkeypatch):
     monkeypatch.setattr(ht.time,'sleep',lambda _:None)
-    secret=OneTimePassword('private-test-value')
+    prompt=Mock()
     progress=[]
     class Manual(StorageChooser):
         paused=0
         def read(self, *, login=False):
             if self.state=='storage' and any('직접 로그인' in item for item in progress):
-                assert secret.take()==''
+                prompt.assert_not_called()
                 assert not self.actions
                 if self.paused<2:
                     self.paused+=1
@@ -1127,13 +1130,13 @@ def test_unverified_storage_waits_for_manual_login_and_original_tab(tmp_path,mon
                 self.state='home'
             return super().read(login=login)
     screen=Manual(tmp_path)
-    worker=ht.SignedInDownloader(screen,tmp_path,threading.Event(),progress.append,request_password=lambda:secret)
+    worker=ht.SignedInDownloader(screen,tmp_path,threading.Event(),progress.append,request_password=prompt)
     worker.navigate()
     assert worker.certificate_status=='storage_unverified'
     assert screen.paused==2 and screen.submits==0
     assert screen.actions==['나의 메뉴','합계표 조회']
     assert sum('처음 열었던' in step for step in progress)==1
-    assert 'private-test-value' not in str(progress)
+    prompt.assert_not_called()
 
 
 def test_login_only_recovers_same_tab_id_and_rechecks_document():
@@ -1263,3 +1266,55 @@ def test_certificate_cells_and_separate_dialog_footer(case):
             assert [call.args for call in value.SetValue.call_args_list]==[('test-only',),('',)]
         else:
             value.SetValue.assert_not_called()
+
+
+@pytest.mark.parametrize('reason',['unavailable','embedded','other_origin'])
+def test_unverified_password_frame_skips_prompt_and_resumes_all_four(tmp_path,monkeypatch,reason):
+    monkeypatch.setattr(ht.time,'sleep',lambda _:None)
+    downloads=tmp_path/'Downloads'
+    downloads.mkdir()
+    prompt=Mock()
+    messages=[]
+    screen=CertificateScreen(downloads)
+    screen.certificate_form=Mock(side_effect=ht.UnverifiedFrame('internal', reason=reason))
+    def progress(text):
+        messages.append(text)
+        if '직접 로그인' in text:
+            assert screen.state=='selected'
+            prompt.assert_not_called()
+            screen.state='home'  # user finished in Chrome
+    batch=ht.SignedInDownloader(screen,downloads,threading.Event(),progress,request_password=prompt)
+    result=batch.run(tmp_path/'data',2026,11)
+    assert batch.frame_issue==reason
+    assert screen.certificate_form.call_count==(1 if reason=='other_origin' else 6)
+    assert screen.submits==0 and screen.confirmations==4
+    assert [r[1] for r in result]==['저장 완료']*4
+    assert any('최대 5분' in text for text in messages)
+    prompt.assert_not_called()
+
+
+def test_delayed_certificate_frame_verified_before_requesting_password(tmp_path,monkeypatch):
+    monkeypatch.setattr(ht.time,'sleep',lambda _:None)
+    screen=CertificateScreen(tmp_path)
+    screen.certificate_form=Mock(side_effect=[ht.UnverifiedFrame('loading'),True,True])
+    def ask():
+        assert screen.certificate_form.call_count==2
+        return OneTimePassword('test-only')
+    prompt=Mock(side_effect=ask)
+    batch=ht.SignedInDownloader(screen,tmp_path,threading.Event(),Mock(),request_password=prompt)
+    batch.navigate()
+    prompt.assert_called_once()
+    assert screen.submits==1 and batch.frame_issue is None
+
+
+def test_session_completed_during_prompt_discards_password(tmp_path,monkeypatch):
+    monkeypatch.setattr(ht.time,'sleep',lambda _:None)
+    secret=OneTimePassword('private-test-value')
+    screen=CertificateScreen(tmp_path)
+    def ask():
+        screen.state='home'
+        return secret
+    batch=ht.SignedInDownloader(screen,tmp_path,threading.Event(),Mock(),request_password=ask)
+    batch.navigate()
+    assert screen.submits==0 and secret.take()==''
+    assert screen.actions[-1]=='합계표 조회'

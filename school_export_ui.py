@@ -25,10 +25,11 @@ def open_school_export(parent, root_path, initial_year, initial_month, center):
     window.title('학사 자료 저장'); dark_titlebar(window); center(window, 860, 400)
     body = ttk.Frame(window, padding=18); body.pack(fill='both', expand=True)
     ttk.Label(body, text=f'{initial_year}년 {month}월 · 학사 자료 4종 저장', style='Section.TLabel').pack(anchor='w')
-    ttk.Label(body, text=f'저장 폴더: {destination}', wraplength=810).pack(anchor='w', pady=8)
+    target = tk.StringVar(value=f'저장 폴더: {destination}')
+    ttk.Label(body, textvariable=target, wraplength=810).pack(anchor='w', pady=8)
     ttk.Label(body, text='학사 합계표를 활성화해 자동 저장합니다. 실행 중에는 마우스·키보드 사용을 멈추세요.\n조회 기간은 학사 화면에 설정된 기간을 사용합니다. Esc 또는 중단으로 멈출 수 있습니다.', wraplength=810).pack(anchor='w')
     tree = ttk.Treeview(body, columns=('kind','state','file'), show='headings', height=4)
-    for key, title, width in [('kind','자료',145), ('state','상태',95), ('file','저장 파일 / 확인사항',550)]:
+    for key, title, width in [('kind','자료',145), ('state','상태',95), ('file','확인사항',550)]:
         tree.heading(key,text=title); tree.column(key,width=width)
     for kind in KINDS:
         tree.insert('', 'end', iid=kind, values=(kind,'대기',''))
@@ -66,10 +67,16 @@ def open_school_export(parent, root_path, initial_year, initial_month, center):
             while True:
                 kind, value = messages.get_nowait()
                 if kind == 'progress':
-                    label, state, detail = value; tree.item(label, values=value); status.set(f'{label}: {state}')
+                    label, state, detail = value
+                    tree.item(label, values=(label, state, '' if state == '저장 완료' else detail))
+                    status.set(f'{label}: {state}')
                     continue
                 if kind == 'done':
-                    status.set(f'{value}종 저장 완료.')
+                    if value == len(KINDS):
+                        target.set('')
+                        status.set('학사 자료 내려받기 완료')
+                    else:
+                        status.set(f'{value}/{len(KINDS)}종 저장됨. 나머지 자료를 확인하세요.')
                     window.deiconify(); window.lift(); window.attributes('-topmost', True)
                     window.after(1000, lambda: window.winfo_exists() and window.attributes('-topmost', False))
                     window.focus_force()

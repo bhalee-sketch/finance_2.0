@@ -8,6 +8,7 @@ from hometax_login import OneTimePassword,OWNER,EXPIRY
 from hometax_download import READY_STATES, DOWNLOAD_ORDER,DownloadError
 from hometax_chrome import downloads_folder,download_signed_in
 from hometax_save import export_paths, export_verified
+from hometax_window import successful_downloads
 from verifier import year_folder
 from ui_theme import dark_titlebar
 
@@ -99,15 +100,19 @@ def open_hometax(parent,root_path,initial_year,initial_month,center,open_file):
     window.minsize(860,620);center(window,1000,720)
     body=ttk.Frame(window,padding=18);body.pack(fill='both',expand=True)
     ttk.Label(body,text='홈택스 자료 내려받기',style='Section.TLabel').pack(anchor='w')
-    ttk.Label(body,text='Chrome의 홈택스 로그인 상태를 확인하고 매입·매출 4종을 받습니다. 로그인이 필요할 때만 비밀번호를 입력하세요.',
+    ttk.Label(body,text='로그인돼 있으면 바로 4종을 받습니다. 인증서 자동 입력이 가능할 때만 Work Space가 비밀번호를 요청합니다.',
               style='Muted.TLabel',wraplength=800).pack(fill='x',pady=(5,0))
     bar=ttk.Frame(body);bar.pack(fill='x',pady=12)
     year=tk.StringVar(value=str(initial_year));month=tk.StringVar(value=str(initial_month))
     ttk.Label(bar,text='연도').pack(side='left');year_input=ttk.Spinbox(bar,from_=1900,to=9999,textvariable=year,width=7);year_input.pack(side='left',padx=6)
     ttk.Label(bar,text='월').pack(side='left');month_input=ttk.Combobox(bar,textvariable=month,values=[str(m) for m in range(1,13)],state='readonly',width=5);month_input.pack(side='left',padx=6)
     options=None
+    default_folder=chrome_folder=downloads_folder()
+    source_hint=tk.StringVar()
     target=tk.StringVar();ttk.Label(body,textvariable=target,style='Accent.TLabel',wraplength=800).pack(anchor='w')
     def preview(*args):
+        source_hint.set('이번에 받은 파일만 월 폴더로 옮깁니다. Chrome 다운로드 위치를 바꾼 경우에만 지정하세요.'
+                        if chrome_folder==default_folder else 'Chrome 원본을 찾을 위치  ·  '+str(chrome_folder))
         try:
             folder=year_folder(root_path,year.get())/f'{int(month.get())}월'
             target.set('검증 후 파일명 변경 및 자동 이동  ·  '+str(folder)+('\n추가 저장  ·  '+options[0] if options else ''))
@@ -115,12 +120,10 @@ def open_hometax(parent,root_path,initial_year,initial_month,center,open_file):
     year.trace_add('write',preview);month.trace_add('write',preview);preview()
     primary=ttk.Frame(body);primary.pack(fill='x',pady=(10,6))
     signed=ttk.Frame(body);signed.pack(fill='x',pady=(0,6))
-    chrome_folder=downloads_folder()
-    source_hint=tk.StringVar(value='이번에 받은 파일만 월 폴더로 옮깁니다. Chrome 다운로드 위치를 바꾼 경우에만 지정하세요.')
     ttk.Label(body,text=f'사용 인증서  ·  {OWNER} (만료일 {EXPIRY})    작업이 끝날 때까지 홈택스 탭을 유지해 주세요.',
               style='Muted.TLabel',wraplength=800).pack(fill='x',pady=(0,8))
     tree=ttk.Treeview(body,columns=('kind','state','info'),show='headings',height=5)
-    for key,label,width in [('kind','자료 종류',150),('state','진행',165),('info','저장 파일 / 확인사항',500)]:tree.heading(key,text=label);tree.column(key,width=width,anchor='w')
+    for key,label,width in [('kind','자료 종류',150),('state','진행',165),('info','확인사항',500)]:tree.heading(key,text=label);tree.column(key,width=width,anchor='w')
     tree.pack(fill='both',expand=True)
     for kind in DOWNLOAD_ORDER:tree.insert('','end',iid=kind,values=(kind,'대기',''))
     status=tk.StringVar(value='인증·보안 안내가 나타나면 Chrome에서 직접 확인하세요. 작업 중에는 홈택스 탭을 유지해 주세요.')
@@ -160,7 +163,7 @@ def open_hometax(parent,root_path,initial_year,initial_month,center,open_file):
         folder=filedialog.askdirectory(parent=window,title='Chrome이 원본을 내려받는 폴더',initialdir=str(chrome_folder))
         if folder:
             chrome_folder=Path(folder)
-            source_hint.set('Chrome 원본을 찾을 위치  ·  '+str(chrome_folder))
+            preview()
 
     def configure_save():
         nonlocal options
@@ -179,6 +182,7 @@ def open_hometax(parent,root_path,initial_year,initial_month,center,open_file):
             if not 1<=m<=12:raise ValueError('월을 1~12 사이로 선택하세요.')
             paths=export_paths(*options,year_folder(root_path,y)/f'{m}월') if options else None
         except (ValueError,OSError) as e:messagebox.showerror('조회 조건',str(e),parent=window);return
+        preview()
         folder=chrome_folder
         def run_signed():
             try:
@@ -240,11 +244,17 @@ def open_hometax(parent,root_path,initial_year,initial_month,center,open_file):
             elif kind=='progress':
                 if not stop.is_set():status.set(value)
             elif kind=='done':
-                for item in value:tree.item(item[0],values=item)
-                complete=sum(row[1] in READY_STATES for row in value)
-                issue=next((row[2] for row in value if '중단' in row[1]),'')
+                for label,state,detail in value:
+                    tree.item(label,values=(label,state,'' if state in READY_STATES else detail))
+                if successful_downloads(value):
+                    target.set('')
+                    source_hint.set('')
+                    summary='홈택스 자료 내려받기 완료'
+                else:
+                    complete=sum(row[1] in READY_STATES for row in value)
+                    issue=next((row[2] for row in value if '중단' in row[1]),'나머지 자료를 확인하세요.')
+                    summary=f'{complete}/4종 준비됨. {issue}'
                 retained=', '.join(row[0] for row in value if '원본 유지' in row[1])
-                summary=f'{complete}/4종 준비됨. {issue}' if issue else '4종 준비 완료 · 세금계산서 검증을 실행할 수 있습니다.'
                 if retained:summary+=f' {retained} 원본을 정리하지 못했습니다. 다운로드 폴더를 확인하세요.'
                 status.set(summary)
             elif kind=='error':status.set(value)
