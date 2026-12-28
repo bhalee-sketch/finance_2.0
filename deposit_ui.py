@@ -17,6 +17,35 @@ from fixed_deposit_database import DATABASE as FIXED_DATABASE,load_fixed_account
 from deposit_accounts import DATABASE as REGULAR_DATABASE,load_accounts,import_accounts,store_accounts
 
 
+class InterestComboBox(tk.DropDownComboBox):
+    """Use the same editable suggestion list for typing and the arrow button."""
+    def eventFilter(self,watched,event):
+        if (event.type()==tk.C.QEvent.Type.MouseButtonRelease and watched is self.lineEdit()
+                and event.button()==tk.C.Qt.MouseButton.LeftButton and not watched.hasSelectedText()
+                and self.findText(watched.text())>=0):
+            watched.selectAll()
+        return super().eventFilter(watched,event)
+
+    def showPopup(self):
+        editor=self.lineEdit()
+        completer=editor.completer()
+        self.setFocus()
+        editor.selectAll()
+        self.before_popup()
+        completer.setCompletionPrefix('')
+        completer.complete()
+
+    def hidePopup(self):
+        editor=self.lineEdit()
+        popup=editor.completer().popup() if editor and editor.completer() else None
+        if popup:popup.hide()
+        super().hidePopup()
+
+
+class InterestSearch(ttk.Combobox):
+    qt_type=InterestComboBox
+
+
 def format_amount_entry(entry):
     field=entry._q
     field.setAlignment(tk.C.Qt.AlignmentFlag.AlignRight)
@@ -41,7 +70,8 @@ def format_amount_entry(entry):
 
 def open_deposit(parent, desktop, center, open_file):
     window=tk.Toplevel(parent);window.title('정기예금 해지계획표')
-    center(window,1200,760);dark_titlebar(window)
+    default_width=1200
+    center(window,default_width,760);dark_titlebar(window)
     window.minsize(1020,650)
 
     frame=ttk.Frame(window,padding=16);frame.pack(fill='both',expand=True)
@@ -77,7 +107,8 @@ def open_deposit(parent, desktop, center, open_file):
     month_box.pack(side='left',padx=8)
     footer.pack(side='bottom',fill='x',pady=(6,0))
     body.pack(fill='both',expand=True)
-    form=ttk.Frame(body);form.pack(fill='x')
+    form=ttk.Frame(body);form.pack(fill='x',anchor='w')
+    form._q.setMaximumWidth(default_width-32)
     listing=ttk.Frame(body);listing.pack(fill='both',expand=True)
     editing=None
     fixed={};regular={};interest={};foptions={};roptions={};ioptions={};entries={};counter=0
@@ -163,9 +194,7 @@ def open_deposit(parent, desktop, center, open_file):
             else:regular=catalog
             refresh_options()
             if interest_only:
-                if separate_interest.get():
-                    obox._q.setFocus()
-                    obox._q.lineEdit().selectAll()
+                if separate_interest.get():focus_interest()
                 else:
                     message+=' 이자 별도 이체를 체크하면 검색할 수 있습니다.'
             status.set(message)
@@ -231,12 +260,18 @@ def open_deposit(parent, desktop, center, open_file):
     ttk.Label(heading,textvariable=mode,style='Accent.TLabel').pack(side='left')
     ttk.Label(heading,textvariable=info,style='Muted.TLabel').pack(side='left',padx=16)
     accounts=ttk.Frame(form);accounts.pack(fill='x')
-    for col in range(3):accounts.columnconfigure(col,weight=1)
+    for col,weight in enumerate((36,32,32)):accounts.columnconfigure(col,weight=weight)
     ttk.Label(accounts,text='출금할 정기예금 계좌').grid(row=0,column=0,sticky='w')
     ttk.Label(accounts,text='원금 이체 계좌').grid(row=0,column=1,sticky='w')
-    ttk.Checkbutton(accounts,text='이자 별도 이체',variable=separate_interest).grid(row=0,column=2,sticky='w')
+    def focus_interest():
+        if separate_interest.get():
+            obox._q.setFocus()
+            obox._q.lineEdit().selectAll()
+    ttk.Checkbutton(accounts,text='이자 별도 이체',variable=separate_interest,
+                    command=focus_interest).grid(row=0,column=2,sticky='w')
     def account_input(col,label,var):
-        box=ttk.Combobox(accounts,textvariable=var,state='normal')
+        widget=InterestSearch if var is other else ttk.Combobox
+        box=widget(accounts,textvariable=var,state='normal')
         box._q.setAccessibleName(label)
         box._q.setSizeAdjustPolicy(tk.W.QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         box._q.lineEdit().setPlaceholderText('계좌명 또는 계좌번호 검색')
@@ -278,7 +313,7 @@ def open_deposit(parent, desktop, center, open_file):
             if is_fixed:show_principal()
         def complete(event=None):
             if completer is not None:completer.popup().hide()
-            catalog,options=candidates()
+            catalog,options=lookup() if completer is not None else candidates()
             try:
                 key=resolve_catalog(catalog,options,var.get())
                 var.set(next(label for label,value in options.items() if value==key))
@@ -287,11 +322,11 @@ def open_deposit(parent, desktop, center, open_file):
                 if event is not None and getattr(event,'keysym','')=='Return':
                     box.event_generate('<Down>')
             if is_fixed:show_principal()
-        box.configure(postcommand=candidates)
         if box is obox:
             # Use the committed editor text, including paste and Korean IME input.
             # Keep suggestions separate so filtering cannot reset the editor.
             editor=box._q.lineEdit()
+            editor.installEventFilter(box._q)
             suggestions=tk.C.QStringListModel(editor)
             completer=tk.W.QCompleter(suggestions,editor)
             completer.setCompletionMode(tk.W.QCompleter.CompletionMode.UnfilteredPopupCompletion)
@@ -300,9 +335,12 @@ def open_deposit(parent, desktop, center, open_file):
             def suggest(text):
                 suggestions.setStringList(labels(text,*lookup()) if text.strip() else [])
             editor.textEdited.connect(suggest)
+            editor.returnPressed.connect(complete)
+            box.configure(postcommand=lambda:suggestions.setStringList(list(lookup()[1])))
         else:
+            box.configure(postcommand=candidates)
             box.bind('<KeyRelease>',changed)
-        box.bind('<Return>',complete)
+            box.bind('<Return>',complete)
         box.bind('<FocusOut>',complete)
         box.bind('<<ComboboxSelected>>',complete)
     attach_search(fbox,fvalue,lambda:(fixed,foptions),True)
@@ -312,14 +350,14 @@ def open_deposit(parent, desktop, center, open_file):
     grid=ttk.Frame(form);grid.pack(fill='x',pady=8)
     for column,(label,var) in enumerate([('세전이자',gross),('법인세',corp),('지방소득세',local),('처리예정일',processing)]):
         is_date=var is processing
-        grid.columnconfigure(column,weight=1)
+        grid.columnconfigure(column,weight=(29,24,24,19)[column])
         ttk.Label(grid,text=label).grid(row=0,column=column,sticky='w',padx=4)
         input_box=ttk.Entry(grid,textvariable=var,width=12 if is_date else 9)
         input_box._q.setAccessibleName('처리예정일 (YYYY-MM-DD)' if is_date else label)
         if is_date:input_box._q.setPlaceholderText('YYYY-MM-DD')
         else:format_amount_entry(input_box)
         input_box.grid(row=1,column=column,sticky='ew',padx=4,pady=(3,0))
-    buttons=ttk.Frame(form);buttons.pack(fill='x',pady=(0,10))
+    buttons=ttk.Frame(grid);buttons.grid(row=1,column=4,sticky='e')
     hint=tk.StringVar()
     def show_net(*_):
         try:
@@ -334,11 +372,14 @@ def open_deposit(parent, desktop, center, open_file):
             hint.set('세전이자와 세금 금액을 확인하세요.')
     for var in (gross,corp,local):var.trace_add('write',show_net)
     show_net()
-    ttk.Label(buttons,textvariable=hint,style='Muted.TLabel').pack(side='left')
+    net_label=ttk.Label(grid,textvariable=hint,style='Muted.TLabel')
+    net_label.grid(row=0,column=4,sticky='e')
+    net_label._q.setAlignment(tk.C.Qt.AlignmentFlag.AlignRight | tk.C.Qt.AlignmentFlag.AlignVCenter)
+    grid.columnconfigure(4,minsize=net_label._q.sizeHint().width())
     ttk.Separator(listing).pack(fill='x')
     actions=ttk.Frame(listing);actions.pack(fill='x',pady=8)
     ttk.Label(actions,textvariable=summary,style='Accent.TLabel').pack(side='left')
-    ttk.Label(actions,text='행 선택으로 수정 · 체크로 여러 건 삭제',style='Muted.TLabel').pack(side='left',padx=14)
+    ttk.Label(actions,text='수정하거나 삭제할 행을 선택하세요.',style='Muted.TLabel').pack(side='left',padx=14)
     table=ttk.Frame(listing);table.pack(fill='both',expand=True)
     columns=[('name','계좌명',160),('account','출금계좌',150),('principal','원금',120),
              ('net','세후이자',95),('destination','원금 계좌',150),
@@ -348,10 +389,16 @@ def open_deposit(parent, desktop, center, open_file):
         tree.heading(col,text=label)
         anchor='e' if col in ('principal','net') else 'w' if col=='name' else 'center'
         tree.column(col,width=width,minwidth=75,anchor=anchor)
-    def fit_name(_):
-        available=tree._q.viewport().width()-48-sum(width for col,_,width in columns if col!='name')
-        tree.column('name',width=max(160,available))
-    tree.bind('<Configure>',fit_name,add='+')
+    def fit_columns(_):
+        # Share extra room among the data columns while keeping dates compact.
+        extra=max(0,tree._q.viewport().width()-sum(width for _,_,width in columns))
+        weights=(26,16,14,12,16,16,0)
+        used=0
+        for (col,_,width),weight in zip(columns,weights,strict=True):
+            share=extra*(used+weight)//100-extra*used//100
+            tree.column(col,width=width+share)
+            used+=weight
+    tree.bind('<Configure>',fit_columns,add='+')
     def row_values(entry):
         fixed_account=entry['fixed']
         destination=entry['destination']
@@ -374,7 +421,6 @@ def open_deposit(parent, desktop, center, open_file):
         editing=None
         tree._q.clearSelection()
         tree._q.setCurrentIndex(tk.C.QModelIndex())
-        for iid in checked_entries():checked_entries.set_checked(iid,False)
         for field in (fvalue,dest,other,gross,corp,local):field.set('')
         separate_interest.set(False)
         try:
@@ -385,7 +431,7 @@ def open_deposit(parent, desktop, center, open_file):
         mode.set('새 항목 입력')
         save_button.configure(text='목록에 추가')
         show_principal()
-        update_delete_buttons()
+        delete_button.configure(state='disabled')
         if focus:fbox._q.setFocus()
 
     def new_entry():
@@ -450,7 +496,7 @@ def open_deposit(parent, desktop, center, open_file):
         mode.set(f"수정 중  ·  {e['fixed']['account']}")
         status.set('수정 후 변경사항 저장을 누르세요. 다른 건을 추가하려면 새로 입력을 누르세요.')
         save_button.configure(text='변경사항 저장')
-        update_delete_buttons()
+        delete_button.configure(state='normal')
         def display_account(options,account):
             key=account_key(account['account'])
             return next((label for label,value in options.items() if value==key),account['account'])
@@ -460,38 +506,24 @@ def open_deposit(parent, desktop, center, open_file):
         other.set(display_account(ioptions,e['interest_destination']) if e['interest_destination'] else '')
         gross.set(amount_text(e['gross']));corp.set(amount_text(e['corp']));local.set(amount_text(e['local']));processing.set(e['date'].isoformat());show_principal()
     tree.bind('<<TreeviewSelect>>',select_entry)
-    from check_list import tree_checks
-    checked_entries=tree_checks(tree,centered=True)
-    def update_delete_buttons(*_):
-        count=len(checked_entries())
-        checked_button.configure(text=f'체크한 {count}건 삭제' if count else '체크 항목 삭제',
-                                 state='normal' if count else 'disabled')
-        delete_button.configure(state='normal' if editing else 'disabled')
 
-    def delete(checked=False):
-        selected=set(checked_entries() if checked else tree.selection())
-        if not selected:return
-        title=f'체크한 {len(selected)}건' if checked else f"선택한 계좌 {entries[editing]['fixed']['account']}"
-        if not messagebox.askyesno('해지 목록 삭제',f'{title}\n해지 목록에서 삭제할까요?',parent=window):return
-        try:save_entries({iid:entry for iid,entry in entries.items() if iid not in selected})
+    def delete_selected():
+        selected=editing
+        if selected is None or tree.selection()!=(selected,):return
+        account=entries[selected]['fixed']['account']
+        if not messagebox.askyesno('해지 목록 삭제',f'선택한 계좌 {account}\n해지 목록에서 삭제할까요?',parent=window):return
+        try:save_entries({iid:entry for iid,entry in entries.items() if iid!=selected})
         except (OSError,ValueError) as exc:
             messagebox.showerror('해지 목록 저장 실패',str(exc),parent=window);return
-        if editing in selected:reset_form()
-        # Keep unrelated input intact if only other checked rows are removed.
-        with tk.C.QSignalBlocker(tree._q.selectionModel()):
-            tree.delete(*selected)
-            if editing:tree.selection_set(editing)
-        update_delete_buttons()
-        status.set(f'{len(selected)}건을 삭제하고 해지 목록을 저장했습니다.')
+        reset_form()
+        tree.delete(selected)
+        status.set('1건을 삭제하고 해지 목록을 저장했습니다.')
 
     save_button=ttk.Button(buttons,text='목록에 추가',command=save_entry,style='Primary.TButton')
     save_button.pack(side='right')
     ttk.Button(buttons,text='새로 입력',command=new_entry).pack(side='right',padx=8)
-    checked_button=ttk.Button(actions,text='체크 항목 삭제',command=lambda:delete(True))
-    checked_button.pack(side='right')
-    delete_button=ttk.Button(actions,text='선택 행 삭제',command=delete)
-    delete_button.pack(side='right',padx=8)
-    tree.model.dataChanged.connect(update_delete_buttons)
+    delete_button=ttk.Button(actions,text='선택 행 삭제',command=delete_selected,state='disabled')
+    delete_button.pack(side='right')
     tree.pack(fill='both',expand=True)
     ttk.Separator(footer).pack(fill='x',pady=(0,4))
     ttk.Label(footer,textvariable=status,style='Muted.TLabel',wraplength=740).pack(fill='x')

@@ -75,10 +75,21 @@ class FixedUpdateTests(unittest.TestCase):
                 self.assertEqual(len({entry.y() for entry in ordered}),1)
                 self.assertEqual([entry.x() for entry in ordered],sorted(entry.x() for entry in ordered))
                 view=window._q.findChild(q.W.QTableView)
-                from check_list import CenteredCheckDelegate
-                self.assertIsInstance(view.itemDelegateForColumn(0),CenteredCheckDelegate)
+                for width in (1020,1720,1200):
+                    window._q.resize(width,760)
+                    q.application().processEvents()
+                    account_boxes={w.accessibleName():w for w in window._q.findChildren(q.W.QComboBox)}
+                    main=account_boxes['출금할 정기예금 계좌']
+                    interest=account_boxes['이자 이체 계좌']
+                    self.assertLess(processing.width(),amount_fields['법인세'].width())
+                    self.assertLess(amount_fields['법인세'].width(),amount_fields['세전이자'].width())
+                    self.assertLess(amount_fields['세전이자'].width(),interest.width())
+                    self.assertLess(interest.width(),main.width())
+                    self.assertLessEqual(main.width(),420)
+                    self.assertLess(view.columnWidth(0),view.viewport().width()*.3)
+                self.assertEqual(view.model().columnCount(),7)
+                self.assertEqual(view.model().headerData(0,q.C.Qt.Orientation.Horizontal),'계좌명')
                 table=view.model().sourceModel().owner
-                self.assertEqual(table.column('#0','anchor'),'center')
                 self.assertEqual(table.column('principal','anchor'),'e')
                 self.assertEqual(table.column('net','anchor'),'e')
                 for entry in window._q.findChildren(q.W.QLineEdit):
@@ -226,6 +237,53 @@ class FixedUpdateTests(unittest.TestCase):
                     self.assertEqual(combo.currentText(),'101-23-03456 · 테스트은행 · 별도 이자')
         finally:root.destroy()
 
+    def test_interest_digits_from_checkbox_dropdown_and_selected_account(self):
+        from PySide6.QtTest import QTest
+        root=q.Tk()
+        app=q.application()
+        Qt=q.C.Qt
+        try:
+            with tempfile.TemporaryDirectory() as folder:
+                folder=Path(folder)
+                database=folder/'settings'/'deposit plan'/'interest_accounts.sqlite3'
+                store_accounts(database,{n:{'account':n,'bank':'은행','name':'테스트'}
+                                         for n in ('1012303456','102123456')},'테스트')
+                open_deposit(root,lambda:folder,lambda w,x,y:w.geometry('1020x650'),lambda *_:None)
+                window=next(w for w in root.winfo_children() if isinstance(w,q.Toplevel))
+                combo=next(w for w in window._q.findChildren(q.W.QComboBox) if w.accessibleName()=='이자 이체 계좌')
+                check=next(w for w in window._q.findChildren(q.W.QCheckBox) if w.text()=='이자 별도 이체')
+                end=time.monotonic()+5
+                while combo.count()!=2 and time.monotonic()<end:QTest.qWait(10)
+                self.assertEqual(combo.count(),2)
+                window._q.activateWindow()
+                QTest.qWait(30)
+                # Send keys through the window so a lost focus cannot be hidden
+                # by delivering test events directly to the editor.
+                def type_digits(digits,keypad=False):
+                    modifier=Qt.KeyboardModifier.KeypadModifier if keypad else Qt.KeyboardModifier.NoModifier
+                    for digit in digits:
+                        self.assertIsNotNone(app.focusWindow())
+                        QTest.keyClick(app.focusWindow(),Qt.Key(ord(digit)),modifier)
+                    self.assertEqual(combo.currentText(),digits)
+
+                QTest.mouseClick(check,Qt.MouseButton.LeftButton,pos=q.C.QPoint(8,check.height()//2))
+                type_digits('03456')
+                QTest.keyClick(app.focusWindow(),Qt.Key.Key_Return)
+                self.assertTrue(combo.currentText().startswith('1012303456 ·'))
+                QTest.mouseClick(combo,Qt.MouseButton.LeftButton,pos=q.C.QPoint(combo.width()-10,combo.height()//2))
+                popup=combo.lineEdit().completer().popup()
+                self.assertTrue(popup.isVisible())
+                type_digits('23456',keypad=True)
+                self.assertEqual(popup.model().rowCount(),1)
+                QTest.keyClick(app.focusWindow(),Qt.Key.Key_Enter,Qt.KeyboardModifier.KeypadModifier)
+                self.assertTrue(combo.currentText().startswith('102123456 ·'))
+                QTest.mouseClick(combo.lineEdit(),Qt.MouseButton.LeftButton)
+                type_digits('3456')
+                self.assertEqual(popup.model().rowCount(),2)
+                QTest.keyClick(app.focusWindow(),Qt.Key.Key_Return)
+                self.assertEqual(combo.currentText(),'3456')
+        finally:root.destroy()
+
     def test_draft_reopens_in_last_worked_month_and_persists_deletion(self):
         root=q.Tk()
         try:
@@ -319,11 +377,11 @@ class FixedUpdateTests(unittest.TestCase):
                 table.selection_set('1')
                 self.assertTrue(check.isChecked())
                 self.assertTrue(combo['이자 이체 계좌'].currentText().startswith('000-09'))
-                rect=table._q.visualRect(table._q.model().index(0,0))
-                table.event_generate('<Button-1>',x=rect.center().x(),y=rect.center().y())
-                self.assertEqual(buttons['체크 항목 삭제'].text(),'체크한 1건 삭제')
-                with patch.object(q.messagebox,'askyesno',return_value=True):
-                    buttons['체크 항목 삭제'].click()
+                self.assertEqual([name for name in buttons if '삭제' in name],['선택 행 삭제'])
+                with patch.object(q.messagebox,'askyesno',return_value=True) as confirm:
+                    buttons['선택 행 삭제'].click()
+                self.assertIn(values[1],confirm.call_args.args[1])
+                self.assertFalse(buttons['선택 행 삭제'].isEnabled())
                 self.assertEqual(table.get_children(),())
                 window.destroy()
 
