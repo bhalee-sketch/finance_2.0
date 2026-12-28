@@ -47,14 +47,15 @@ def test_patch_selection_requires_a_matching_pair_on_the_newest_release():
 
 
 @pytest.mark.parametrize('action', ['skip', 'install', 'patch', 'full', 'bad_hash', 'cancel', 'launch_error'])
-def test_foreground_setup_handoff(tmp_path, action):
+def test_in_app_update_handoff(tmp_path, action):
     os.environ.setdefault('QT_QPA_PLATFORM','offscreen')
     from PySide6 import QtNetwork
     import qt_ui as tk
     from startup_update import check_for_setup
 
     patch_name = 'WorkSpace-Patch-3.4.4-to-3.4.5-x64.exe'
-    filename = patch_name if action == 'patch' else 'WorkSpace-Setup-3.4.5-x64.exe'
+    full_name = 'WorkSpace-Setup-3.4.5-x64.exe'
+    filename = patch_name if action in ('patch','full') else full_name
     payload = b'MZ' + b'x' * 65536
     checksum = sha256(b'wrong' if action == 'bad_hash' else payload).hexdigest()
     paths = []
@@ -69,9 +70,9 @@ def test_foreground_setup_handoff(tmp_path, action):
                     item['assets'].extend({'name': n, 'state': 'uploaded'} for n in (patch_name, patch_name+'.sha256'))
                 content = json.dumps([item]).encode()
             elif self.path.endswith('.sha256'):
-                content = f'{checksum}  {filename}'.encode()
+                content = f'{checksum}  {self.path.rsplit("/",1)[1][:-7]}'.encode()
             else:
-                assert self.path.endswith(filename)
+                assert self.path.endswith((filename, full_name))
                 content = payload
             self.send_response(200)
             self.send_header('Content-Length', str(len(content)))
@@ -102,10 +103,18 @@ def test_foreground_setup_handoff(tmp_path, action):
                 time.sleep(.01)
             assert until()
 
+        def prepare(root, current, version, package):
+            assert threading.current_thread() != threading.main_thread()
+            assert root == tmp_path and current == '3.4.4' and version == '3.4.5'
+            assert package.read_bytes() == payload
+            if action == 'full' and package.name == patch_name:
+                raise ValueError('patch mismatch')
+
         root = tk.Tk()
         root.geometry('600x400+40+55')
         try:
-            with patch.object(QtNetwork, 'QNetworkAccessManager', LocalNetwork), patch('startup_update.subprocess.Popen') as launch:
+            with patch.object(QtNetwork, 'QNetworkAccessManager', LocalNetwork), patch('startup_update.subprocess.Popen') as launch, \
+                    patch('startup_update.prepare_update', side_effect=prepare) as stage:
                 status = tk.StringVar()
                 check_for_setup(root, tmp_path, '3.4.4', status)
                 dialog = root.grab_current()
@@ -124,7 +133,7 @@ def test_foreground_setup_handoff(tmp_path, action):
                     owner_center = root._q.mapToGlobal(root._q.rect().center())
                     assert (frame.center() - owner_center).manhattanLength() <= 2
                     visible = [b for b in buttons if b.isVisible()]
-                    assert len(visible) == (3 if action == 'patch' else 2)
+                    assert len(visible) == 2
                     left = min(b.geometry().left() for b in visible)
                     right = max(b.geometry().right() for b in visible)
                     message = dialog._q.findChild(tk.W.QLabel)
@@ -142,10 +151,7 @@ def test_foreground_setup_handoff(tmp_path, action):
                     return
                 if action == 'launch_error':
                     launch.side_effect = OSError('launch failed')
-                if action == 'full':
-                    next(b for b in buttons if b.text() == '전체 설치본 받기').click()
-                else:
-                    update.click()
+                update.click()
                 assert not any(button.isVisible() for button in buttons)
                 wait(lambda: len(paths) >= 2)
                 assert paths[1].endswith('/' + filename)
@@ -158,12 +164,19 @@ def test_foreground_setup_handoff(tmp_path, action):
                     assert not list((tmp_path / 'downloads').iterdir())
                     launch.assert_not_called()
                     return
+                if action == 'full':
+                    full = next(b for b in buttons if b.text() == '전체 업데이트')
+                    wait(full.isVisible)
+                    launch.assert_not_called()
+                    assert root.winfo_exists()
+                    full.click()
                 if action in ('bad_hash', 'launch_error'):
                     wait(lambda: update.isEnabled() and update.text() == '다시 시도')
                     assert {b.text() for b in buttons if b.isVisible()} == {'닫기', '다시 시도'}
                     assert root.winfo_exists()
                     if action == 'bad_hash':
                         assert not list((tmp_path / 'downloads').iterdir())
+                        stage.assert_not_called()
                         launch.assert_not_called()
                         return
                     launch.side_effect = None
@@ -178,10 +191,11 @@ def test_foreground_setup_handoff(tmp_path, action):
                     watchdog.stop()
                 assert not root.winfo_exists()
                 assert paths[2].endswith(filename + '.sha256')
-                target = tmp_path / 'downloads' / filename
-                assert target.read_bytes() == payload
-                assert launch.call_args.kwargs['executable'] == str(target)
-                assert f'/AUTORESTART=1 /WAITPID={os.getpid()} /D={tmp_path}' in launch.call_args.args[0]
+                assert paths[-1].endswith((full_name if action=='full' else filename) + '.sha256')
+                assert stage.call_count == (2 if action in ('full','launch_error') else 1)
+                assert not stage.call_args.args[3].exists()
+                assert launch.call_args.args[0] == [str(tmp_path/'WorkSpace.exe'), '--activate', '3.4.5', str(os.getpid())]
+                assert launch.call_args.kwargs['env']['PYINSTALLER_RESET_ENVIRONMENT'] == '1'
         finally:
             paused.set()
             if root.winfo_exists():

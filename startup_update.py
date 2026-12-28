@@ -1,4 +1,4 @@
-"""Check for a Windows Setup release and download it in the open update dialog."""
+"""Download, verify and prepare updates in the app before one controlled restart."""
 import hashlib
 import json
 import os
@@ -10,6 +10,8 @@ import sys
 import qt_ui as tk
 from release_update import GITHUB_HOSTS, MAX_ARCHIVE, SETUP_API, UpdateError, install_root, latest_setup, release_metadata
 from version_status import version_status
+from background_read import BackgroundRead
+from in_app_update import prepare_update, restart_command
 
 
 def check_on_start(root):
@@ -35,7 +37,9 @@ def check_on_start(root):
             channel = release_metadata(Path(sys.executable).parent).get('update_channel')
         except (OSError, ValueError, KeyError):
             channel = None
-        if channel == 'manual':
+        if os.environ.pop('WORKSPACE_ACTIVATING', ''):
+            status.set(f'현재 {current}')
+        elif channel == 'manual':
             status.set(f'현재 {current} · 설치 파일로 업데이트')
         else:
             check_for_setup(root, folder, current, status)
@@ -65,7 +69,7 @@ def check_for_setup(root, folder, current, status):
     actions = tk.W.QHBoxLayout()
     actions.setSpacing(8)
     actions.addStretch()
-    full = tk.ttk.Button(dialog, text='전체 설치본 받기')
+    full = tk.ttk.Button(dialog, text='전체 업데이트')
     later = tk.ttk.Button(dialog, text='닫기', command=dialog.destroy)
     update = tk.ttk.Button(dialog, text='업데이트 하기', style='Primary.TButton', state='disabled')
     for button in (full, later, update):
@@ -95,6 +99,7 @@ def check_for_setup(root, folder, current, status):
     dialog._q.move(x, y)
 
     network = N.QNetworkAccessManager(dialog._q)
+    preparation = BackgroundRead(dialog, tk.StringVar())
     active = None
     output = None
     full_setup = None
@@ -183,16 +188,30 @@ def check_for_setup(root, folder, current, status):
             data.extend(block)
         request(url, collect, lambda: done(bytes(data)), retry)
 
-    def install(target):
-        # NSIS requires the unquoted installation directory as the final argument.
-        command = subprocess.list2cmdline([str(target), '/AUTORESTART=1', f'/WAITPID={os.getpid()}'])
-        try:
-            subprocess.Popen(command + ' /D=' + str(folder), executable=str(target), cwd=folder)
-        except OSError as error:
-            failed(error, lambda: install(target))
-            return
-        status.set('Setup 시작 · Work Space 종료 중')
-        root.destroy()
+    def prepare(target, version, retry):
+        progress.start()
+        notice.set('업데이트를 준비하고 있습니다.\n완료되면 Work Space가 자동으로 다시 시작됩니다.')
+        status.set(f'새 버전 {version} · 업데이트 준비 중')
+
+        def restart(_):
+            try:
+                subprocess.Popen(restart_command(folder, version), cwd=folder,
+                                 env=dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT='1'))
+            except OSError as error:
+                failed(error, retry)
+                return
+            status.set('새 버전으로 다시 시작합니다.')
+            try:
+                target.unlink(missing_ok=True)
+            except OSError:
+                pass
+            root.destroy()
+
+        def not_ready(error):
+            failed(f'기존 버전을 유지합니다. {error}', retry)
+
+        preparation.run(lambda: prepare_update(folder, current, version, target),
+                        restart, not_ready, show_dialog=False)
 
     def download(setup):
         nonlocal output
@@ -202,8 +221,9 @@ def check_for_setup(root, folder, current, status):
         update.configure(state='disabled')
         update._q.hide()
         later._q.hide()
-        notice.set(f'{filename} 다운로드 중…')
-        status.set(f'새 버전 {version} · 설치 파일 다운로드 중')
+        dialog.title('Work Space 업데이트')
+        notice.set(f'{version} 업데이트를 내려받고 있습니다…')
+        status.set(f'새 버전 {version} · 다운로드 중')
         progress._q.show()
         progress.start()
         target = folder / 'downloads' / filename
@@ -237,11 +257,10 @@ def check_for_setup(root, folder, current, status):
             if not output.commit():
                 raise OSError(output.errorString())
             output = None
-            progress.stop()
-            install(target)
+            prepare(target, version, retry)
 
         def downloaded():
-            notice.set('다운로드 완료 · 설치 파일 확인 중…')
+            notice.set('다운로드 완료 · 업데이트 파일 확인 중…')
             read_small(url + '.sha256', 512, verify, retry)
 
         reply = request(url, write, downloaded, retry)
@@ -251,7 +270,8 @@ def check_for_setup(root, folder, current, status):
             if total > 0:
                 progress._q.setRange(0, 100)
                 progress._q.setValue(min(100, count * 100 // total))
-            notice.set(f'{filename} · {count / (1024**2):,.1f} MB 받음')
+            amount = f'{min(100, count * 100 // total)}%' if total > 0 else f'{count / (1024**2):,.1f} MB'
+            notice.set(f'{version} 업데이트 다운로드 중  ·  {amount}\n완료되면 자동으로 다시 시작됩니다.')
         reply.downloadProgress.connect(show_progress)
 
     def checked(data):
@@ -260,13 +280,12 @@ def check_for_setup(root, folder, current, status):
         setup = latest_setup(current, releases)
         progress._q.hide()
         if setup:
-            method = '전체 설치'
+            method = '전체 업데이트'
             if '/WorkSpace-Patch-' in setup[1]:
-                method = '변경 파일 패치'
+                method = '변경 파일만 받기'
                 full_setup = latest_setup(current, releases, prefer_patch=False)
                 full.configure(command=lambda: download(full_setup))
-                full._q.show()
-            notice.set(f'현재 {current} · 새 버전 {setup[0]} · {method}')
+            notice.set(f'현재 {current} → 새 버전 {setup[0]}  ·  {method}\n업데이트 후 자동으로 다시 시작됩니다.')
             status.set(f'새 버전 {setup[0]} · 업데이트 가능')
             update.configure(text='업데이트 하기', state='normal', command=lambda: download(setup))
             later.configure(text='나중에')

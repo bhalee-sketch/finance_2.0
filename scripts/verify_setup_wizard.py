@@ -1,71 +1,100 @@
-"""Exercise the interactive Windows update wizard in the release smoke test."""
+"""Windows release checks for in-app preparation and older clients' automatic handoff."""
 import ctypes
+from contextlib import contextmanager
 from ctypes import wintypes
+import os
+from pathlib import Path
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 import time
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from in_app_update import prepare_update, restart_command
+from patch_files import file_manifest
+from release_update import atomic_json, current_state, release_path
 
-def verify_setup(installer, folder, previous):
-    user32 = ctypes.WinDLL('user32', use_last_error=True)
-    window_callback = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
-    user32.EnumWindows.argtypes = [window_callback, wintypes.LPARAM]
-    user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
-    user32.GetDlgItem.argtypes = [wintypes.HWND, ctypes.c_int]
-    user32.GetDlgItem.restype = wintypes.HWND
-    user32.SendMessageTimeoutW.argtypes = [
-        wintypes.HWND, wintypes.UINT, wintypes.WPARAM, ctypes.c_void_p,
-        wintypes.UINT, wintypes.UINT, ctypes.c_void_p,
-    ]
-    user32.SendMessageTimeoutW.restype = wintypes.LPARAM
-    user32.IsWindowEnabled.argtypes = [wintypes.HWND]
-    user32.IsWindowVisible.argtypes = [wintypes.HWND]
-    user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
 
-    command = subprocess.list2cmdline([installer, '/AUTORESTART=1', f'/WAITPID={previous.pid}']) + ' /D=' + folder
-    process = subprocess.Popen(command, executable=installer)
+@contextmanager
+def previous_instance():
+    with subprocess.Popen([sys.executable, __file__, '--previous-instance'],
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE) as previous:
+        try:
+            assert previous.stdout.readline().strip() == b'ready'
+            yield previous
+        finally:
+            previous.stdin.close()
 
-    def click_page(label, timeout):
-        matched = None
 
-        @window_callback
-        def find_button(hwnd, _):
-            nonlocal matched
-            pid = wintypes.DWORD()
-            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-            if pid.value != process.pid or not user32.IsWindowVisible(hwnd):
-                return True
-            button = user32.GetDlgItem(hwnd, 1)
-            if not button or not user32.IsWindowEnabled(button):
-                return True
-            text = ctypes.create_unicode_buffer(80)
-            user32.SendMessageTimeoutW(button, 0x000D, len(text), text, 0x0002, 1000, None)  # WM_GETTEXT
-            if text.value.replace('&', '').strip() == label:
-                matched = hwnd, button
-                return False
-            return True
-
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline and process.poll() is None:
-            user32.EnumWindows(find_button, 0)
-            if matched is not None:
-                hwnd, button = matched
-                if not user32.PostMessageW(hwnd, 0x0111, 1, button):  # WM_COMMAND / IDOK
-                    raise ctypes.WinError(ctypes.get_last_error())
-                return
-            time.sleep(.2)
-        raise RuntimeError(f'Setup did not show the {label} button.')
-
+def verify_restart(root, previous, base, version):
+    # Exercise the real launcher with a live handoff PID, without running Setup.
+    command = restart_command(root, version)
+    command[-1] = str(previous.pid)
+    launcher = subprocess.Popen(command, cwd=root, env=dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT='1'))
     try:
-        click_page('설치', 30)
-        # The first Setup page must be accessible while the old process and
-        # its instance mutex still exist. Now let that process exit normally.
-        assert previous.poll() is None
+        time.sleep(2)
+        assert launcher.poll() is None and current_state(root)['current'] == base
         previous.stdin.close()
         assert previous.wait(timeout=10) == 0
-        click_page('마침', 120)
-        if process.wait(timeout=25) != 0:
-            raise RuntimeError('Setup did not exit successfully.')
+        assert launcher.wait(timeout=90) == 0
+        assert current_state(root) == {'current':version, 'previous':base}
+        assert not (root/'pending.json').exists()
+        print('In-app restart and ready marker verified:', base, '->', version, flush=True)
+    finally:
+        if launcher.poll() is None:
+            launcher.terminate()
+            launcher.wait(timeout=10)
+        # Only close the application started from this disposable test directory.
+        app = release_path(root, version)/'WorkSpaceApp.exe'
+        subprocess.run(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command',
+                        "$p = Get-Process WorkSpaceApp -ErrorAction SilentlyContinue | "
+                        "Where-Object { $_.Path -eq $env:TEST_APP_PATH }; "
+                        "if (!$p) { exit 1 }; foreach ($app in $p) { $app.Kill(); if (!$app.WaitForExit(20000)) { exit 2 } }"],
+                       env=dict(os.environ, TEST_APP_PATH=str(app)), check=True, timeout=30)
+
+
+def verify_setup(installer, folder):
+    payload = Path(os.environ['WORKSPACE_PAYLOAD'])
+    version = current_state(payload)['current']
+    base = current_state(folder)['current']
+    expected = file_manifest(release_path(payload, version))
+    # Keep the old process and its application mutex alive throughout preparation.
+    with TemporaryDirectory(dir=folder.parent, prefix='test update ') as directory, previous_instance() as previous:
+        root = Path(directory)
+        if base == version:  # Full package test following a fresh install.
+            base = '0.0.0'
+            release_path(root, base).mkdir(parents=True)
+        else:
+            import shutil
+            shutil.copytree(release_path(folder, base), release_path(root, base), copy_function=os.link)
+        os.link(payload/'WorkSpace.exe', root/'WorkSpace.exe')
+        atomic_json(root/'current.json', {'current': base})
+        prepare_update(root, base, version, installer)
+        assert file_manifest(release_path(root, version)) == expected
+        assert current_state(root)['current'] == base
+        assert previous.poll() is None
+        verify_restart(root, previous, base, version)
+    with previous_instance() as previous:
+        verify_legacy_update(installer, folder, previous, version)
+
+
+def verify_legacy_update(installer, folder, previous, version):
+    # 3.5.22 and earlier use /AUTORESTART. No wizard buttons can be required.
+    command = subprocess.list2cmdline([installer, '/AUTORESTART=1', f'/WAITPID={previous.pid}'])
+    process = subprocess.Popen(command + ' /D=' + str(folder), executable=str(installer))
+    try:
+        time.sleep(2)
+        assert process.poll() is None, 'Setup did not wait for the previous process.'
+        previous.stdin.close()
+        assert previous.wait(timeout=10) == 0
+        if process.wait(timeout=150) != 0:
+            raise RuntimeError('Automatic update failed.')
+        deadline = time.monotonic() + 70
+        while time.monotonic() < deadline:
+            if current_state(folder)['current'] == version:
+                return
+            time.sleep(.2)
+        raise RuntimeError('The launcher did not activate the update.')
     finally:
         if process.poll() is None:
             process.terminate()
@@ -82,10 +111,4 @@ if __name__ == '__main__':
         print('ready', flush=True)
         sys.stdin.buffer.read(1)
     else:
-        with subprocess.Popen([sys.executable, __file__, '--previous-instance'],
-                              stdin=subprocess.PIPE, stdout=subprocess.PIPE) as previous:
-            try:
-                assert previous.stdout.readline().strip() == b'ready'
-                verify_setup(*sys.argv[1:], previous)
-            finally:
-                previous.stdin.close()
+        verify_setup(Path(sys.argv[1]), Path(sys.argv[2]))

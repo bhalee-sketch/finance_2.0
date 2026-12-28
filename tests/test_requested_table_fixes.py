@@ -57,7 +57,7 @@ class TableFixTests(unittest.TestCase):
             for field in ('세전이자','법인세','지방소득세'):fields[field].setText('0')
             buttons={button.text():button for button in window._q.findChildren(q.W.QPushButton)}
             with patch('result_paths.desktop_dir',return_value=Path(folder)):
-                buttons['목록에 추가  →'].click()
+                buttons['목록에 추가'].click()
                 buttons['계획표 생성'].click()
                 self.wait(lambda:bool(opened))
             self.assertEqual(len(opened),1)

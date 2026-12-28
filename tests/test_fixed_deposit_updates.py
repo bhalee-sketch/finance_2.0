@@ -182,8 +182,12 @@ class FixedUpdateTests(unittest.TestCase):
                     elif edit.accessibleName() in ('세전이자','법인세','지방소득세'):
                         edit.setText('1000' if edit.accessibleName()=='세전이자' else '0')
                         self.assertEqual(edit.text(),'1,000' if edit.accessibleName()=='세전이자' else '0')
-                buttons['목록에 추가  →'].click()
+                buttons['목록에 추가'].click()
                 self.assertEqual(len(table.get_children()),1)
+                self.assertEqual(table.selection(),())
+                self.assertFalse(combo['출금할 정기예금 계좌'].currentText())
+                self.assertFalse(combo['원금 이체 계좌'].currentText())
+                self.assertFalse(buttons['선택 행 삭제'].isEnabled())
                 window.destroy()
 
                 window,combo,table,buttons=open_window()
@@ -194,12 +198,46 @@ class FixedUpdateTests(unittest.TestCase):
                 self.assertEqual(values[3],'1,000')
                 self.assertEqual(values[4:6],[combo['원금 이체 계좌'].itemText(0).split(' · ',1)[0]]*2)
                 self.assertEqual(values[6],scheduled_date)
+                # A selected row enters edit mode. Starting a new entry must
+                # leave the stored row intact and remove the selection entirely.
+                save=buttons['목록에 추가']
+                table.selection_set('1')
+                self.assertEqual(save.text(),'변경사항 저장')
+                self.assertTrue(buttons['선택 행 삭제'].isEnabled())
+                fields={w.accessibleName():w for w in window._q.findChildren(q.W.QLineEdit)}
+                fields['세전이자'].setText('2200')
+                buttons['새로 입력'].click()
+                self.assertFalse(fields['세전이자'].text())
+                self.assertEqual(table.selection(),())
+                self.assertFalse(table._q.currentIndex().isValid())
+                self.assertEqual(save.text(),'목록에 추가')
+                self.assertEqual(table.item('1','values')[3],'1,000')
+                q.application().processEvents()
+                self.assertLess(save.mapTo(window._q,save.rect().bottomLeft()).y(),
+                                table._q.mapTo(window._q,table._q.rect().topLeft()).y())
+                for name in ('출금할 정기예금 계좌','원금 이체 계좌'):
+                    combo[name].setEditText(combo[name].itemText(1))
+                for name in ('세전이자','법인세','지방소득세'):fields[name].setText('0')
+                save.click()
+                self.assertEqual(len(table.get_children()),2)
+                table.selection_set('2')
+                with patch.object(q.messagebox,'askyesno',return_value=False):
+                    buttons['선택 행 삭제'].click()
+                self.assertEqual(table.selection(),('2',))
+                with patch.object(q.messagebox,'askyesno',return_value=True):
+                    buttons['선택 행 삭제'].click()
+                self.assertEqual(table.get_children(),('1',))
+                self.assertEqual(save.text(),'목록에 추가')
                 table.selection_set('1')
                 check=next(w for w in window._q.findChildren(q.W.QCheckBox) if w.text()=='이자 별도 이체')
                 check.setChecked(True)
                 combo['이자 이체 계좌'].setEditText(combo['이자 이체 계좌'].itemText(0))
-                buttons['선택 항목 수정'].click()
+                self.assertEqual(save.text(),'변경사항 저장')
+                save.click()
                 self.assertEqual(table.item('1','values')[5],'000-09')
+                self.assertEqual(save.text(),'목록에 추가')
+                self.assertFalse(check.isChecked())
+                self.assertFalse(combo['이자 이체 계좌'].currentText())
                 combo['월'].setCurrentText('11')
                 self.assertEqual(table.get_children(),())
                 combo['월'].setCurrentText('12')
@@ -208,7 +246,9 @@ class FixedUpdateTests(unittest.TestCase):
                 self.assertTrue(combo['이자 이체 계좌'].currentText().startswith('000-09'))
                 rect=table._q.visualRect(table._q.model().index(0,0))
                 table.event_generate('<Button-1>',x=rect.center().x(),y=rect.center().y())
-                buttons['체크 항목 삭제'].click()
+                self.assertEqual(buttons['체크 항목 삭제'].text(),'체크한 1건 삭제')
+                with patch.object(q.messagebox,'askyesno',return_value=True):
+                    buttons['체크 항목 삭제'].click()
                 self.assertEqual(table.get_children(),())
                 window.destroy()
 

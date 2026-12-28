@@ -18,14 +18,19 @@ ShowInstDetails show
 Var AutoRestart
 Var InstallMutex
 Var WaitHandle
+Var PrepareOnly
+!ifdef PATCH_DIR
+Var Bundle
+!endif
 
 !define MUI_ICON "..\assets\workspace.ico"
 !define MUI_FINISHPAGE_RUN "$INSTDIR\WorkSpace.exe"
 !define MUI_FINISHPAGE_RUN_NOTCHECKED
-!define MUI_PAGE_CUSTOMFUNCTION_SHOW ShowUpdateDirectory
+!define MUI_PAGE_CUSTOMFUNCTION_PRE SkipUpdatePage
 !insertmacro MUI_PAGE_DIRECTORY
+!define MUI_PAGE_CUSTOMFUNCTION_SHOW ShowUpdateProgress
 !insertmacro MUI_PAGE_INSTFILES
-!define MUI_PAGE_CUSTOMFUNCTION_SHOW ShowUpdateFinish
+!define MUI_PAGE_CUSTOMFUNCTION_PRE SkipUpdatePage
 !insertmacro MUI_PAGE_FINISH
 !insertmacro MUI_UNPAGE_CONFIRM
 !insertmacro MUI_UNPAGE_INSTFILES
@@ -45,6 +50,20 @@ Function .onInit
   StrCpy $InstallMutex $1
   ${GetParameters} $0
   ${GetOptions} $0 "/AUTORESTART=" $AutoRestart
+  ; Older clients hand off the verified download after shutting down.
+  StrCmp $AutoRestart "1" legacy_update
+  IfSilent 0 normal_install
+  ClearErrors
+  ${GetOptions} $0 "/PREPARE=" $PrepareOnly
+  IfErrors normal_install
+  ; The app passes a fresh, empty staging directory via /D. Only unpack
+  ; there, never change the live launcher, shortcuts or version selection.
+  StrCmp $PrepareOnly "1" 0 normal_install
+  IfFileExists "$INSTDIR\.workspace-stage" 0 blocked
+  IfFileExists "$INSTDIR\current.json" blocked done
+  legacy_update:
+  SetAutoClose true
+  normal_install:
   ClearErrors
   ${GetOptions} $0 "/WAITPID=" $0
   IfErrors check_running
@@ -68,20 +87,18 @@ Function .onInit
   done:
 FunctionEnd
 
-Function ShowUpdateDirectory
+Function SkipUpdatePage
   StrCmp $AutoRestart "1" 0 done
-  ${NSD_SetText} $mui.DirectoryPage.Text "아래 폴더에 설치된 Work Space를 업데이트합니다. 설치를 눌러 계속하세요."
-  EnableWindow $mui.DirectoryPage.Directory 0
-  EnableWindow $mui.DirectoryPage.BrowseButton 0
+  Abort
   done:
 FunctionEnd
 
-Function ShowUpdateFinish
+Function ShowUpdateProgress
   StrCmp $AutoRestart "1" 0 done
-  ShowWindow $mui.FinishPage.Run ${SW_HIDE}
-  ${NSD_SetText} $mui.FinishPage.Text "업데이트 설치가 완료되었습니다.$\r$\n$\r$\n마침을 누르면 Work Space가 자동으로 다시 시작됩니다."
-  GetDlgItem $0 $HWNDPARENT 1
-  ${NSD_SetFocus} $0
+  SendMessage $HWNDPARENT ${WM_SETTEXT} 0 "STR:Work Space 업데이트"
+  !insertmacro MUI_HEADER_TEXT "Work Space 업데이트" "완료되면 자동으로 다시 시작됩니다."
+  SetDetailsView hide
+  SetDetailsPrint none
   done:
 FunctionEnd
 
@@ -89,7 +106,8 @@ Function .onInstSuccess
   StrCmp $AutoRestart "1" 0 done
   System::Call 'kernel32::CloseHandle(p $InstallMutex)'
   ClearErrors
-  Exec '"$INSTDIR\WorkSpace.exe"'
+  ; Keep the previous version active until the new menu reports ready.
+  Exec '"$INSTDIR\WorkSpace.exe" --activate "${VERSION}" 0'
   IfErrors 0 done
   SetErrorLevel 1
   MessageBox MB_ICONEXCLAMATION "설치는 완료됐습니다. 바탕화면에서 Work Space를 다시 실행해 주세요."
@@ -97,7 +115,8 @@ Function .onInstSuccess
 FunctionEnd
 
 Section "Work Space"
-  ; Show the wizard before waiting. The process handle refers to the exact
+  StrCmp $PrepareOnly "1" install_files
+  ; The process handle refers to the exact
   ; original instance even if Windows subsequently reuses its PID.
   StrCmp $WaitHandle "" check_instance
   DetailPrint "기존 Work Space 종료를 기다리고 있습니다…"
@@ -124,37 +143,47 @@ Section "Work Space"
   SetShellVarContext current
 !ifdef PATCH_DIR
   InitPluginsDir
-  SetOutPath "$PLUGINSDIR"
+  StrCpy $Bundle "$PLUGINSDIR"
+  StrCmp $PrepareOnly "1" 0 +2
+  StrCpy $Bundle "$INSTDIR"
+  SetOutPath "$Bundle"
   File "${PATCH_DIR}\patch.json"
   File "${PAYLOAD}\WorkSpace.exe"
-  SetOutPath "$PLUGINSDIR\changed"
+  SetOutPath "$Bundle\changed"
   File /r "${PATCH_DIR}\changed\*"
+  StrCmp $PrepareOnly "1" prepared
   DetailPrint "기존 파일을 확인하고 변경 사항을 적용하고 있습니다…"
   SetOutPath "$INSTDIR"
   ExecWait '"$PLUGINSDIR\WorkSpace.exe" --prepare-patch "$INSTDIR" "$PLUGINSDIR" "${VERSION}"' $0
   IfErrors patch_failed
   StrCmp $0 0 0 patch_failed
-  File /oname=.workspace-current.tmp "${PAYLOAD}\current.json"
   System::Call 'kernel32::CopyFileW(w "$PLUGINSDIR\WorkSpace.exe", w "$INSTDIR\.workspace-launcher.tmp", i 0) i.r0'
   StrCmp $0 0 patch_failed
   System::Call 'kernel32::MoveFileExW(w "$INSTDIR\.workspace-launcher.tmp", w "$INSTDIR\WorkSpace.exe", i 9) i.r0'
   StrCmp $0 0 patch_failed
+  StrCmp $AutoRestart "1" patch_ready
+  File /oname=.workspace-current.tmp "${PAYLOAD}\current.json"
   System::Call 'kernel32::MoveFileExW(w "$INSTDIR\.workspace-current.tmp", w "$INSTDIR\current.json", i 9) i.r0'
   StrCmp $0 0 patch_failed patch_ready
   patch_failed:
   Delete "$INSTDIR\.workspace-current.tmp"
   Delete "$INSTDIR\.workspace-launcher.tmp"
   IfSilent +2
-  MessageBox MB_ICONSTOP "패치를 적용할 수 없습니다. Work Space를 다시 열고 업데이트 창에서 '전체 설치본 받기'를 선택하세요."
+  MessageBox MB_ICONSTOP "패치를 적용할 수 없습니다. Work Space를 다시 열고 전체 업데이트를 사용하세요."
   SetErrorLevel 1
   Abort
   patch_ready:
 !else
   SetOutPath "$INSTDIR\versions\${VERSION}"
   File /r "${PAYLOAD}\versions\${VERSION}\*"
+  StrCmp $PrepareOnly "1" prepared
   SetOutPath "$INSTDIR"
   File "${PAYLOAD}\WorkSpace.exe"
+  StrCmp $AutoRestart "1" 0 write_current
+  IfFileExists "$INSTDIR\current.json" keep_current
+  write_current:
   File "${PAYLOAD}\current.json"
+  keep_current:
 !endif
   WriteUninstaller "$INSTDIR\Uninstall.exe"
   CreateDirectory "$SMPROGRAMS\Work Space"
@@ -162,9 +191,11 @@ Section "Work Space"
   CreateShortCut "$DESKTOP\Work Space.lnk" "$INSTDIR\WorkSpace.exe"
   WriteRegStr HKCU "Software\WorkSpace" "InstallDir" "$INSTDIR"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\WorkSpace" "DisplayName" "Work Space"
+  StrCmp $AutoRestart "1" +2
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\WorkSpace" "DisplayVersion" "${VERSION}"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\WorkSpace" "DisplayIcon" "$INSTDIR\WorkSpace.exe"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\WorkSpace" "UninstallString" '"$INSTDIR\Uninstall.exe"'
+  prepared:
 SectionEnd
 
 Section "Uninstall"

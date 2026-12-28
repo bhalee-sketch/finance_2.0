@@ -69,6 +69,21 @@ def start_version(root,version,timeout=45):
         raise UpdateError('프로그램 시작 확인이 지연되고 있습니다. 열려 있는 창을 확인하세요. 현재 버전 선택은 유지됩니다.')
     finally:marker.unlink(missing_ok=True)
 
+def update_display_version(root, version):
+    # Only reflect a successful switch in the matching per-user installation.
+    if sys.platform != 'win32':return
+    import winreg
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r'Software\WorkSpace') as key:
+            if Path(winreg.QueryValueEx(key, 'InstallDir')[0]).resolve() != root.resolve():return
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                r'Software\Microsoft\Windows\CurrentVersion\Uninstall\WorkSpace', 0,
+                winreg.KEY_SET_VALUE | winreg.KEY_WOW64_64KEY) as key:
+            winreg.SetValueEx(key, 'DisplayVersion', 0, winreg.REG_SZ, version)
+    except OSError:
+        pass  # Version activation does not depend on the Add/Remove Programs listing.
+
+
 def activate(root,version,start=start_version):
     root=Path(root);state=current_state(root);info=release_metadata(release_path(root,version))
     if info['version']!=version:raise UpdateError('버전 폴더가 올바르지 않습니다.')
@@ -81,6 +96,7 @@ def activate(root,version,start=start_version):
         (root/'pending.json').unlink(missing_ok=True);raise
     if ready:
         atomic_json(root/'current.json',{'current':version,'previous':state['current']})
+        update_display_version(root,version)
         (root/'pending.json').unlink(missing_ok=True);return True
     (root/'pending.json').unlink(missing_ok=True)
     try:restored=start(root,state['current'])
@@ -106,7 +122,9 @@ def main():
             show_message('이미 실행 중이거나 업데이트를 준비 중입니다. 기존 창을 확인하세요.',0x40);return
         if len(sys.argv)>1 and sys.argv[1] in ('--activate','--rollback'):
             if len(sys.argv)!=4:raise UpdateError('업데이트 실행 인자가 올바르지 않습니다.')
-            wait_for_exit(int(sys.argv[3]));activate(root,sys.argv[2])
+            wait_for_exit(int(sys.argv[3]))
+            os.environ['WORKSPACE_ACTIVATING']='1'
+            activate(root,sys.argv[2])
         else:
             if instance_running(root):
                 show_message('이미 실행 중입니다. 기존 메뉴 창 또는 플로팅을 확인하세요.',0x40);return
