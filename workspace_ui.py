@@ -70,7 +70,7 @@ class Workspace:
         self.home=ttk.Frame(self.notebook);self.home._q.setObjectName('WorkspaceHomePanel')
         home_layout=W.QVBoxLayout(self.home._q);home_layout.setContentsMargins(0,0,0,0)
         from home_dashboard import Dashboard
-        self.dashboard=Dashboard(launcher.work_settings,self.open_dashboard_loans)
+        self.dashboard=Dashboard(launcher.work_settings)
         home_layout.addWidget(self.dashboard)
         self.notebook.add(self.home,text='대시보드')
 
@@ -128,7 +128,6 @@ class Workspace:
         home_active=current==str(self.home)
         if home_active and getattr(self,'_home_visible',True) is False:
             self.dashboard.planner.reload()
-            self.dashboard.refresh_loans()
         self._home_visible=home_active
         self.home_button.setChecked(home_active)
         if self.top_tabs.property('homeActive')!=home_active:
@@ -171,14 +170,6 @@ class Workspace:
         if self.root.grab_current() is None:
             self.notebook.select(self.home)
         self.home_button.setChecked(self.notebook.select()==str(self.home))
-
-    def open_dashboard_loans(self,data,year,scope,principal):
-        key=next((k for k,(name,_) in self.commands.items() if name=='차입금관리'),None)
-        if key:
-            self.open(key)
-            window=self.tabs.get(key)
-            if window:
-                window.show_dashboard_loans(data,year,scope,principal)
 
     def cycle_tab(self,offset):
         if self.root.grab_current() is not None:return

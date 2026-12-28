@@ -9,10 +9,84 @@ import time
 from PySide6 import QtCore as C, QtGui as G, QtWidgets as W
 from work_records import RecordBook, SECTIONS
 from dashboard_widgets import background
+from deposit_schedule import deposit_month
 from korean_holidays import HolidayYear, RETRY_SECONDS, load_holidays
 
 HEADERS = (*SECTIONS['일정'], '시작', '종료', '구분')
 CHECK = '체크사항'
+MATURITY = '정기예금 만기'
+DAY_DETAIL = C.Qt.ItemDataRole.UserRole + 1
+
+
+class DayDelegate(W.QStyledItemDelegate):
+    '''Render calendar days with a distinct line for linked deposits.'''
+    def paint(self, painter, option, index):
+        detail = index.data(DAY_DETAIL)
+        if not detail:
+            return super().paint(painter,option,index)
+        number, holiday, maturity, titles, today = detail
+        selected = bool(option.state & W.QStyle.StateFlag.State_Selected)
+        light = option.palette.base().color().lightness() > 128
+        accent = G.QColor('#7149a9' if light else '#c9afff')
+        badge = G.QColor('#f0eafa' if light else '#403257')
+        text = option.palette.text().color()
+        painter.save()
+        painter.setClipRect(option.rect)
+        if selected:
+            painter.fillRect(option.rect, G.QColor('#f8f5fd' if light else '#342842'))
+            painter.setPen(G.QPen(accent, 2))
+            painter.drawRect(option.rect.adjusted(1,1,-1,-1))
+        rect = option.rect.adjusted(5,4,-5,-3)
+        painter.setRenderHint(G.QPainter.RenderHint.Antialiasing)
+        font = G.QFont(option.font)
+        font.setBold(True)
+        painter.setFont(font)
+        line = painter.fontMetrics().height()+3
+        top = C.QRect(rect.left(),rect.top(),rect.width(),line)
+        day_color = text
+        if holiday or index.column()==0:
+            day_color = G.QColor('#b33e54' if light else '#ff9da9')
+        elif index.column()==6:
+            day_color = G.QColor('#4264ae' if light else '#a7c5ff')
+        if today:
+            painter.setPen(C.Qt.PenStyle.NoPen)
+            painter.setBrush(accent)
+            painter.drawEllipse(C.QRect(top.x(),top.y(),line,line))
+        painter.setPen(G.QColor('#ffffff' if light else '#241930') if today else day_color)
+        painter.drawText(top.adjusted(0,0,line-top.width(),0), C.Qt.AlignmentFlag.AlignCenter, str(number))
+        font.setBold(False)
+        font.setPointSizeF(max(8.0,font.pointSizeF()-1))
+        painter.setFont(font)
+        metrics = painter.fontMetrics()
+        alignment = C.Qt.AlignmentFlag.AlignLeft | C.Qt.AlignmentFlag.AlignVCenter
+        if holiday:
+            label = top.adjusted(line+3,0,0,0)
+            painter.setPen(day_color)
+            painter.drawText(label,alignment,metrics.elidedText(holiday,C.Qt.TextElideMode.ElideRight,label.width()))
+        y = top.bottom()+3
+        height = metrics.height()+4
+        if maturity:
+            box = C.QRect(rect.left(),y,rect.width(),height)
+            painter.setPen(C.Qt.PenStyle.NoPen)
+            painter.setBrush(badge)
+            painter.drawRoundedRect(box,4,4)
+            painter.setPen(accent)
+            painter.save()
+            painter.translate(box.x()+3,box.y())
+            painter.scale(min(1.0,(box.width()-6)/max(1,metrics.horizontalAdvance(maturity))),1.0)
+            painter.drawText(C.QRect(0,0,max(box.width(),metrics.horizontalAdvance(maturity)+3),height),alignment,maturity)
+            painter.restore()
+            y += height + 1
+        painter.setPen(text)
+        limit = max(0,(rect.bottom()-y+1)//height)
+        for i, title in enumerate(titles[:limit]):
+            remaining = len(titles)-limit
+            suffix = f' +{remaining}' if i == limit-1 and remaining>0 else ''
+            line_text = metrics.elidedText(title,C.Qt.TextElideMode.ElideRight,rect.width()-metrics.horizontalAdvance(suffix))
+            painter.drawText(C.QRect(rect.x(),y,rect.width(),height),alignment,line_text+suffix)
+            y += height
+        painter.restore()
+
 
 
 class PlannerStore:
@@ -101,6 +175,8 @@ class CalendarPanel(W.QWidget):
         bar = W.QHBoxLayout()
         layout.addLayout(bar)
         self.month_title = W.QLabel()
+        self.month_title.setStyleSheet('font-size:15pt; font-weight:700;')
+        self.month_title.setAlignment(C.Qt.AlignmentFlag.AlignCenter)
         for title, fn in [('‹',lambda:self.shift(-1)),('›',lambda:self.shift(1)),('오늘',lambda:self.select(date.today()))]:
             btn = W.QPushButton(title)
             btn.clicked.connect(fn)
@@ -113,9 +189,11 @@ class CalendarPanel(W.QWidget):
                 bar.addWidget(self.month_title)
         bar.addStretch()
         add = W.QPushButton('+ 일정 추가')
+        add.setProperty('role','Primary.TButton')
         add.clicked.connect(lambda:self.edit())
         bar.addWidget(add)
         self.grid = W.QTableWidget(0,7)
+        self.grid.setItemDelegate(DayDelegate(self.grid))
         self.grid.setEditTriggers(W.QAbstractItemView.EditTrigger.NoEditTriggers)
         self.grid.setSelectionMode(W.QAbstractItemView.SelectionMode.SingleSelection)
         self.grid.verticalHeader().hide()
@@ -134,12 +212,19 @@ class CalendarPanel(W.QWidget):
         self.agenda_box = W.QGroupBox()
         schedule = W.QVBoxLayout(self.agenda_box)
         self.agenda = W.QListWidget()
+        self.agenda.setHorizontalScrollBarPolicy(C.Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.agenda.setVerticalScrollMode(W.QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self.agenda.setSpacing(3)
+        self.agenda.setMinimumWidth(156)
         self.agenda.itemDoubleClicked.connect(lambda i:self.edit(i))
         schedule.addWidget(self.agenda)
         edit_button = W.QPushButton('선택 일정 수정')
         edit_button.clicked.connect(lambda:self.edit(self.agenda.currentItem()) if self.agenda.currentItem() else None)
+        edit_button.setEnabled(False)
+        self.agenda.currentItemChanged.connect(
+            lambda item,_:edit_button.setEnabled(bool(item and item.data(C.Qt.ItemDataRole.UserRole))))
         schedule.addWidget(edit_button)
-        side.addWidget(self.agenda_box)
+        side.addWidget(self.agenda_box, 3)
         checks = W.QGroupBox('주요 체크사항')
         ck = W.QVBoxLayout(checks)
         self.checks = W.QListWidget()
@@ -149,7 +234,7 @@ class CalendarPanel(W.QWidget):
         add_check = W.QPushButton('+ 체크사항 추가')
         add_check.clicked.connect(lambda:self.edit(check=True))
         ck.addWidget(add_check)
-        side.addWidget(checks)
+        side.addWidget(checks, 2)
         for view in (self.agenda,self.checks):
             view.setSizePolicy(W.QSizePolicy.Policy.Expanding,W.QSizePolicy.Policy.Ignored)
             view.setMinimumHeight(48)
@@ -158,6 +243,7 @@ class CalendarPanel(W.QWidget):
         self.reload()
 
     def arrange(self,narrow):
+        self.right.setMinimumHeight(385 if narrow else 0)
         self.layout_grid.addWidget(self.left,0,0)
         self.layout_grid.addWidget(self.right,int(narrow),int(not narrow))
         self.layout_grid.setColumnStretch(0,3)
@@ -178,6 +264,7 @@ class CalendarPanel(W.QWidget):
         except (OSError, ValueError, sqlite3.Error) as exc:
             self.events = []
             self.planner_error = str(exc)
+        self.deposits, self.deposit_issues = deposit_month(self.store.path.parent, self.day)
         self.request_holidays()
         self.draw_month()
 
@@ -204,13 +291,14 @@ class CalendarPanel(W.QWidget):
     def draw_month(self):
         holidays = self.holiday_years.get(self.day.year)
         notice = '공휴일 조회 중…' if holidays is None else holidays.status
+        notice = '  ·  '.join(filter(None, (notice, *self.deposit_issues)))
         self.holiday_status.setText(notice)
         self.holiday_status.setVisible(bool(notice))
         weeks = calendar.Calendar(6).monthdayscalendar(self.day.year,self.day.month)
         self.grid.blockSignals(True)
         self.grid.clearContents()
         self.grid.setRowCount(len(weeks))
-        row_height = max(68, self.grid.fontMetrics().lineSpacing() * 3 + 4)
+        row_height = max(78, self.grid.fontMetrics().height() * 3 + 20)
         header_height = self.grid.horizontalHeader().sizeHint().height()
         self.grid.setMinimumHeight(max(445, header_height + row_height * len(weeks) + 4))
         self.month_title.setText(f'{self.day.year}년 {self.day.month}월')
@@ -221,13 +309,19 @@ class CalendarPanel(W.QWidget):
                 day = self.day.replace(day=n)
                 entries = [e[1][1] for e in self.events if e[1][0]==day.isoformat()]
                 names = holidays.days.get(day.isoformat(), []) if holidays else []
-                lines = ['  '.join(filter(None, (str(n), ' · '.join(names))))]
-                lines.extend(entries[:2])
-                if len(entries) > 2:
-                    lines[-1] += f'  외 {len(entries)-2}건'
+                linked = self.deposits.get(day.isoformat(), [])
+                maturity = MATURITY if linked else ''
+                if len(linked)>1:
+                    maturity += f' {len(linked)}건'
+                holiday = ' · '.join(names)
+                lines = ['  '.join(filter(None,(str(n), holiday)))]
+                if maturity:
+                    lines.append(maturity)
+                lines.extend(entries)
                 item = W.QTableWidgetItem('\n'.join(lines))
                 item.setData(C.Qt.ItemDataRole.UserRole,n)
-                item.setToolTip('\n'.join([*names, *entries]))
+                item.setData(DAY_DETAIL,(n, holiday, maturity, entries, day==date.today()))
+                item.setToolTip('\n'.join(filter(None, [*names,maturity,*entries])))
                 item.setTextAlignment(C.Qt.AlignmentFlag.AlignTop|C.Qt.AlignmentFlag.AlignLeft)
                 if names or col in (0, 6):
                     item.setForeground(G.QColor('#A43D53' if names or col == 0 else '#475CB0'))
@@ -253,6 +347,13 @@ class CalendarPanel(W.QWidget):
                 holiday.setForeground(G.QColor('#A43D53'))
                 holiday.setFlags(C.Qt.ItemFlag.ItemIsEnabled)
                 self.agenda.addItem(holiday)
+        for account,source in self.deposits.get(self.day.isoformat(), []):
+            label = f"{MATURITY}  ·  {account['bank']}\n{account['account']}\n{account['name']}"
+            item = W.QListWidgetItem(label)
+            item.setSizeHint(C.QSize(0, self.agenda.fontMetrics().lineSpacing()*4+10))
+            item.setToolTip(f"{label}\n원금 {account['principal']:,.0f}원\n자동 연동 · {source}")
+            item.setFlags(C.Qt.ItemFlag.ItemIsEnabled | C.Qt.ItemFlag.ItemIsSelectable)
+            self.agenda.addItem(item)
         if self.planner_error:
             self.agenda.addItem('업무 일정 조회 실패 · ' + self.planner_error)
         self.checks.blockSignals(True)

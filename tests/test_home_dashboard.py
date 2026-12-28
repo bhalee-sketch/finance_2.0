@@ -97,31 +97,27 @@ class DashboardTests(TestCase):
             self.assertEqual(reopened.month(next_month)[0][0], (key,1))
             self.assertEqual(dict(reopened.month(day))[rows['확인 업무']][3],'완료')
 
-    def test_filter_at_load_time_and_mismatch_rendering(self):
+    def test_home_uses_full_calendar_without_loading_financial_cards(self):
         import qt_ui as qt
-        from dashboard_finance import DashboardData, Period
         from home_dashboard import Dashboard
 
         qt.application()
-        with TemporaryDirectory() as folder, patch('home_dashboard.background') as worker:
-            home = Dashboard(Path(folder), lambda *args: None)
+        with TemporaryDirectory() as folder, patch('dashboard_calendar.background'), \
+                patch('dashboard_finance.load_dashboard') as reports:
+            home = Dashboard(Path(folder))
             try:
                 home.planner.select(date(2024,2,29))
-                home.selector.setCurrentIndex(2)
-                snapshot = DashboardData(tuple(range(2021,2026)), {
-                    (2025,'비등록금'): Period(cash=(120,110)), (2025,'전체'): Period(cash=(0,0))})
-                worker.call_args.args[2](snapshot)
-                self.assertIn('차이 10원', home.cash.note.text())
-                self.assertEqual(home.trends['cash'].rows[-1], (2025,(None,)))
-                home.selector.setCurrentIndex(0)
-                self.assertEqual(home.trends['cash'].rows[-1], (2025,(0,)))
-                self.assertIn('2024 자료 없음', home.cash.note.text())
-                self.assertEqual(home.loan_amount.text(), '조회 중…')
-                worker.call_args.args[2]({'전체': 1250, '등록금': None, '비등록금': None})
-                self.assertEqual(home.loan_amount.text(), '1,250원')
-                self.assertIn('최근 5개년', home.cash.basis.text())
-                self.assertIsNone(home.t_chart.balance)
-                self.assertEqual(home.planner.day, date(2024,2,29))
+                home.show()
+                for width in (1200,730,1200):
+                    home.resize(width,750)
+                    qt.application().processEvents()
+                    self.assertEqual(home.planner.day, date(2024,2,29))
+                    self.assertEqual(home.narrow,width<800)
+                    self.assertGreaterEqual(home.planner.grid.height(),445)
+                self.assertIs(home.widget(),home.planner)
+                self.assertFalse(home.findChildren(qt.W.QComboBox))
+                self.assertFalse(home.findChildren(qt.W.QGroupBox, 'DashboardCard'))
+                reports.assert_not_called()
             finally:
                 home.close()
 

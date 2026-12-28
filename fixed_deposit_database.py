@@ -45,7 +45,7 @@ def normalize_source(source):
             if not unit or not text('예치기관') or not text('예적금명'):raise ValueError(f'{row_number}행의 은행·회계단위·계좌명을 확인하세요.')
             result[key]={'account':account,'bank':BANKS.get(text('예치기관'),text('예치기관')),
                          'unit':unit.replace('비등록금','비'),'name':text('예적금명'),
-                         'principal':principal,'maturity':text('만기일')}
+                         'principal':principal,'maturity':text('해지예정일') or text('만기해지일') or text('만기일') or text('해지일')}
         if not result:raise ValueError('사용 가능한 정기예금 계좌가 없습니다.')
         return result,dict(excluded)
     finally:stream.close()

@@ -48,7 +48,14 @@ def read_catalog(path, fixed):
             if mapping is None:
                 headers=[re.sub(r'\s+','',str(v or '')) for v in row]
                 tentative={k:next((headers.index(a) for a in aliases if a in headers),None) for k,aliases in required.items()}
-                if all(v is not None for v in tentative.values()):mapping=tentative;continue
+                if all(v is not None for v in tentative.values()):
+                    mapping=tentative
+                    if fixed:
+                        for heading in ('해지예정일','만기해지일','만기일','해지일'):
+                            if heading in headers:
+                                mapping['maturity']=headers.index(heading)
+                                break
+                    continue
                 if idx>=10:break
                 continue
             if not any(v is not None and str(v).strip() for v in row):continue
@@ -64,6 +71,7 @@ def read_catalog(path, fixed):
                 value=get('principal')
                 if value is None or str(value).strip()=='':raise ValueError(f'{path.name} {idx}행: 원금이 없습니다.')
                 data.update(unit=str(get('unit') or ''),principal=number(value))
+                if 'maturity' in mapping:data['maturity']=str(get('maturity') or '').strip()
                 if data['principal']<0:raise ValueError(f'{path.name} {idx}행: 원금이 음수입니다.')
             result[key]=data
     finally:rows.close()
