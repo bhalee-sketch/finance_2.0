@@ -20,9 +20,12 @@ class BackgroundRead:
         self.busy=True;messages=queue.Queue()
         loading=LoadingIndicator(self.window,self.status) if show_dialog else None
         if loading:loading.start()
+        # Leave inherited disabled states alone. Explicitly disabling a combo's
+        # editor would keep it locked after the parent is enabled again.
         controls=self.window._q.findChildren(q.W.QWidget)
-        states=[(w,w.isEnabled()) for w in controls if isinstance(w,(q.W.QAbstractButton,q.W.QLineEdit,q.W.QComboBox,q.W.QAbstractSpinBox))]
-        for w,_ in states:w.setEnabled(False)
+        enabled_controls=[w for w in controls if w.isEnabled() and isinstance(w,(
+            q.W.QAbstractButton,q.W.QLineEdit,q.W.QComboBox,q.W.QAbstractSpinBox))]
+        for w in enabled_controls:w.setEnabled(False)
         self.status.set('자료를 처리하고 있습니다…')
         def worker():
             try:messages.put((True,work()))
@@ -33,8 +36,8 @@ class BackgroundRead:
             except queue.Empty:self.window.after(50,poll);return
             self.busy=False
             if loading:loading.close()
-            for w,enabled in states:
-                if q.isValid(w):w.setEnabled(enabled)
+            for w in enabled_controls:
+                if q.isValid(w):w.setEnabled(True)
             try:
                 if ok:done(result)
                 else:failed(result)

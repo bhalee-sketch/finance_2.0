@@ -151,6 +151,81 @@ class FixedUpdateTests(unittest.TestCase):
                 self.assertTrue(choices('이자 이체 계좌')[0].startswith('000-03'))
         finally:root.destroy()
 
+    def test_interest_account_search_after_add_and_reopen(self):
+        from PySide6.QtTest import QTest
+        from deposit_search import resolve_catalog
+        root=q.Tk()
+        try:
+            with tempfile.TemporaryDirectory() as folder:
+                folder=Path(folder)
+                def wait(predicate):
+                    end=time.monotonic()+5
+                    while not predicate() and time.monotonic()<end:
+                        QTest.qWait(10)
+                    self.assertTrue(predicate())
+
+                def open_form():
+                    open_deposit(root,lambda:folder,lambda w,x,y:w.geometry(f'{x}x{y}'),lambda *_:None)
+                    window=next(w for w in root.winfo_children() if isinstance(w,q.Toplevel))
+                    wait(lambda:any('정기 75개' in w.text() for w in window._q.findChildren(q.W.QLabel)))
+                    combo=next(b for b in window._q.findChildren(q.W.QComboBox) if b.accessibleName()=='이자 이체 계좌')
+                    check=next(w for w in window._q.findChildren(q.W.QCheckBox) if w.text()=='이자 별도 이체')
+                    return window,combo,check
+
+                def add(number,name):
+                    next(b for b in window._q.findChildren(q.W.QPushButton) if b.text()=='이자이체계좌 설정').click()
+                    dialog=next(d for d in window.winfo_children() if isinstance(d,q.Toplevel) and d.title()=='이자이체계좌 설정')
+                    fields={'계좌번호':number,'은행명':'테스트은행','계좌명':name}
+                    for editor in dialog._q.findChildren(q.W.QLineEdit):
+                        if editor.accessibleName() in fields:editor.setText(fields[editor.accessibleName()])
+                    next(b for b in dialog._q.findChildren(q.W.QPushButton) if b.text()=='추가').click()
+                    wait(lambda:not window._read_task.busy)
+
+                window,combo,check=open_form()
+                add('102-12-3456','신규 이자')
+                self.assertFalse(check.isChecked())
+                check.click()
+                edit=combo.lineEdit()
+                self.assertTrue(edit.isEnabled())
+                edit.setFocus()
+                QTest.keyClicks(edit,'102123456')
+                self.assertEqual(edit.text(),'102123456')
+                QTest.keyClick(edit,q.C.Qt.Key.Key_Return)
+                self.assertEqual(combo.currentText(),'102-12-3456 · 테스트은행 · 신규 이자')
+                add('101-23-03456','별도 이자')
+                self.assertEqual(combo.currentText(),'102-12-3456 · 테스트은행 · 신규 이자')
+                catalog=load_accounts(folder/'settings'/'deposit plan'/'interest_accounts.sqlite3')
+                with self.assertRaisesRegex(ValueError,'2개 계좌'):
+                    resolve_catalog(catalog,{},'3456')
+                for attempt in range(2):
+                    if attempt:
+                        window.destroy()
+                        window,combo,check=open_form()
+                        check.click()
+                    edit=combo.lineEdit()
+                    edit.setFocus()
+                    edit.selectAll()
+                    QTest.keyClicks(edit,'3456')
+                    popup=edit.completer().popup()
+                    wait(popup.isVisible)
+                    model=popup.model()
+                    self.assertEqual(model.rowCount(),2)
+                    index=model.index(1,0)
+                    self.assertEqual(index.data(),'102-12-3456 · 테스트은행 · 신규 이자')
+                    QTest.mouseClick(popup.viewport(),q.C.Qt.MouseButton.LeftButton,
+                                     pos=popup.visualRect(index).center())
+                    self.assertEqual(combo.currentText(),'102-12-3456 · 테스트은행 · 신규 이자')
+                    edit.selectAll()
+                    event=q.G.QInputMethodEvent()
+                    event.setCommitString('별도이자')
+                    q.application().sendEvent(edit,event)
+                    wait(popup.isVisible)
+                    self.assertEqual(model.rowCount(),1)
+                    self.assertTrue(model.index(0,0).data().startswith('101-23-03456'))
+                    QTest.keyClick(edit,q.C.Qt.Key.Key_Return)
+                    self.assertEqual(combo.currentText(),'101-23-03456 · 테스트은행 · 별도 이자')
+        finally:root.destroy()
+
     def test_draft_reopens_in_last_worked_month_and_persists_deletion(self):
         root=q.Tk()
         try:

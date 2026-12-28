@@ -161,7 +161,14 @@ def open_deposit(parent, desktop, center, open_file):
             if interest_only:interest=catalog
             elif is_fixed:fixed=catalog
             else:regular=catalog
-            refresh_options();status.set(message)
+            refresh_options()
+            if interest_only:
+                if separate_interest.get():
+                    obox._q.setFocus()
+                    obox._q.lineEdit().selectAll()
+                else:
+                    message+=' 이자 별도 이체를 체크하면 검색할 수 있습니다.'
+            status.set(message)
         def add_account():
             is_fixed=kind.get()=='정기예금 계좌'
             try:
@@ -256,16 +263,21 @@ def open_deposit(parent, desktop, center, open_file):
     toggle_interest()
     def attach_search(box,var,lookup,is_fixed=False):
         box._q.setCompleter(None)
+        completer=None
+        box._q.setInsertPolicy(tk.W.QComboBox.InsertPolicy.NoInsert)
+        def labels(query,catalog,options):
+            if not query.strip() or query in options:return list(options)
+            keys=set(search_catalog(catalog,query))
+            return [label for label,key in options.items() if key in keys]
         def candidates():
             catalog,options=lookup()
-            keys=list(catalog) if not var.get().strip() or var.get() in options else search_catalog(catalog,var.get())
-            values=[label for label,key in options.items() if key in keys]
-            box.configure(values=values)
+            box.configure(values=labels(var.get(),catalog,options))
             return catalog,options
         def changed(event=None):
             candidates()
             if is_fixed:show_principal()
         def complete(event=None):
+            if completer is not None:completer.popup().hide()
             catalog,options=candidates()
             try:
                 key=resolve_catalog(catalog,options,var.get())
@@ -276,7 +288,20 @@ def open_deposit(parent, desktop, center, open_file):
                     box.event_generate('<Down>')
             if is_fixed:show_principal()
         box.configure(postcommand=candidates)
-        box.bind('<KeyRelease>',changed)
+        if box is obox:
+            # Use the committed editor text, including paste and Korean IME input.
+            # Keep suggestions separate so filtering cannot reset the editor.
+            editor=box._q.lineEdit()
+            suggestions=tk.C.QStringListModel(editor)
+            completer=tk.W.QCompleter(suggestions,editor)
+            completer.setCompletionMode(tk.W.QCompleter.CompletionMode.UnfilteredPopupCompletion)
+            editor.setCompleter(completer)
+            completer.activated[str].connect(var.set)
+            def suggest(text):
+                suggestions.setStringList(labels(text,*lookup()) if text.strip() else [])
+            editor.textEdited.connect(suggest)
+        else:
+            box.bind('<KeyRelease>',changed)
         box.bind('<Return>',complete)
         box.bind('<FocusOut>',complete)
         box.bind('<<ComboboxSelected>>',complete)

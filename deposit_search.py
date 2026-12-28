@@ -3,18 +3,21 @@ import re
 
 
 def search_catalog(catalog,query):
-    query=query.strip().casefold()
+    query=''.join(query.casefold().split())
     if not query:return []
-    exact=[k for k,v in catalog.items() if query in (v['name'].strip().casefold(),v['account'].strip().casefold())]
-    if exact:return exact
-    def search(term):
-        return [k for k,v in catalog.items() if term in v['name'].casefold()
-                or term in v['account'].casefold()
-                or (term.isdigit() and term in re.sub(r'\D','',v['account']))]
-    if re.fullmatch(r'\d{4}',query):
-        padded=search('0'+query)
-        if padded:return padded
-    return search(query)
+    digits=query.replace('-','')
+    digits=digits if digits.isdigit() else ''
+    exact=[]
+    matches=[]
+    for key,entry in catalog.items():
+        name=''.join(entry['name'].casefold().split())
+        account=''.join(entry['account'].casefold().split())
+        number=re.sub(r'\D','',account)
+        if query in (name,account) or (digits and digits==number):
+            exact.append(key)
+        elif query in name or query in account or (digits and digits in number):
+            matches.append(key)
+    return exact or matches
 
 
 def resolve_catalog(catalog,options,query):
